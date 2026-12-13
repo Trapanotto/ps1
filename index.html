@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PS1 Emulator</title>
+    <link rel="stylesheet" href="/src/frontend/style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <header class="toolbar">
+        <label class="btn">BIOS laden<input id="file-bios" type="file" accept=".bin,.rom" hidden /></label>
+        <label class="btn">Disc laden<input id="file-disc" type="file" multiple accept=".cue,.bin,.img,.iso" hidden /></label>
+        <label class="btn">EXE laden<input id="file-exe" type="file" accept=".exe,.psexe" hidden /></label>
+        <button id="btn-run" class="btn" disabled>Start</button>
+        <button id="btn-reset" class="btn" disabled>Reset</button>
+        <button id="btn-fullscreen" class="btn">Vollbild</button>
+        <label class="btn"><input id="chk-analog" type="checkbox" checked /> Analog-Controller (DualShock)</label>
+      </header>
+
+      <div id="screen" class="screen">
+        <canvas id="display" width="640" height="480"></canvas>
+      </div>
+
+      <div class="status">
+        <span id="stats">-- FPS · -- %</span>
+        <span id="message">Lade...</span>
+      </div>
+
+      <section class="help">
+        <div><kbd>Pfeiltasten</kbd> D-Pad &middot; <kbd>Z</kbd> Kreuz &middot; <kbd>X</kbd> Kreis &middot; <kbd>A</kbd> Viereck &middot; <kbd>S</kbd> Dreieck</div>
+        <div><kbd>Q</kbd> L1 &middot; <kbd>W</kbd> R1 &middot; <kbd>1</kbd> L2 &middot; <kbd>2</kbd> R2 &middot; <kbd>Enter</kbd> Start &middot; <kbd>Rücktaste</kbd> oder <kbd>Rechte Umschalt</kbd> Select</div>
+        <div>Gamepad (Standard-Belegung) wird automatisch erkannt; Sticks, L3/R3 und Rumble im Analog-Modus; ohne Analog-Controller wirkt der linke Stick als D-Pad.</div>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

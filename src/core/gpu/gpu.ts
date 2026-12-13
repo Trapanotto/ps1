@@ -1,0 +1,1442 @@
+/**
+ * PlayStation GPU: GP0/GP1 command processing, software rasterizer and
+ * cycle-exact video timing (hblank / vblank events).
+ */
+import type { Scheduler, EventId } from '../scheduler';
+import type { Interrupts } from '../irq';
+import { Irq } from '../types';
+import type { DisplayFrame, DmaPort, MmioDevice, VideoTimingSink } from '../types';
+
+export const VRAM_W = 1024;
+export const VRAM_H = 512;
+
+const NTSC_CPL = 3413;
+const NTSC_LINES = 263;
+const PAL_CPL = 3406;
+const PAL_LINES = 314;
+
+/** Dither offsets, indexed [(y & 3) * 4 + (x & 3)]. */
+const DITHER = new Int32Array([-4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2]);
+
+const HRES = [256, 320, 512, 640];
+const HDIV = [10, 8, 5, 4];
+
+const MODE_CMD = 0;
+const MODE_VRAM_WRITE = 1;
+const MODE_POLYLINE = 2;
+
+function sx11(v: number): number {
+  return (v << 21) >> 21;
+}
+
+export class Gpu implements MmioDevice, DmaPort {
+  /** Called at the start of vertical blank. */
+  onVblank: (() => void) | null = null;
+  isPal = false;
+  readonly vram = new Uint16Array(VRAM_W * VRAM_H);
+  private readonly vram8 = new Uint8Array(this.vram.buffer);
+
+  // ---- draw state ----
+  private e1 = 0; // draw mode (GP0 E1) bits 0..13
+  private texBaseX = 0;
+  private texBaseY = 0;
+  private semiMode = 0;
+  private texDepth = 0;
+  private ditherEnable = false;
+  private flipX = false;
+  private flipY = false;
+  private e2 = 0;
+  private e3 = 0;
+  private e4 = 0;
+  private e5 = 0;
+  private twAndU = 0xff;
+  private twOrU = 0;
+  private twAndV = 0xff;
+  private twOrV = 0;
+  private clipX1 = 0;
+  private clipY1 = 0;
+  private clipX2 = 0;
+  private clipY2 = 0;
+  private offX = 0;
+  private offY = 0;
+  private maskSet = false;
+  private maskCheck = false;
+  private maskOr = 0;
+  private texDisableAllowed = false;
+  private texDisable = false;
+
+  // per-primitive
+  private ditherNow = false;
+  private clutAttr = 0;
+  private clutKey = -1;
+  private clutCount = 0;
+  private readonly clutCache = new Uint16Array(256);
+
+  // ---- GPUSTAT / display state ----
+  private irqFlag = false;
+  private dmaDir = 0;
+  private displayDisabled = true;
+  private dispX = 0;
+  private dispY = 0;
+  private hx1Reg = 0x200;
+  private hx2Reg = 0xc00;
+  private vy1Reg = 0x10;
+  private vy2Reg = 0x100;
+  private hresSel = 0;
+  private hres368 = false;
+  private vres480 = false;
+  private depth24 = false;
+  private interlace = false;
+  private reverse = false;
+  private gpuReadLatch = 0;
+
+  // ---- GP0 command FIFO ----
+  private mode = MODE_CMD;
+  private readonly buf = new Uint32Array(16);
+  private bufPos = 0;
+  private bufNeed = 0;
+  private readonly lenTable = new Uint8Array(256);
+
+  // CPU->VRAM
+  private wX = 0;
+  private wY = 0;
+  private wW = 0;
+  private wCol = 0;
+  private wRow = 0;
+  private wRemain = 0;
+  // VRAM->CPU
+  private rdActive = false;
+  private rdX = 0;
+  private rdY = 0;
+  private rdW = 0;
+  private rdCol = 0;
+  private rdRow = 0;
+  private rdRemain = 0;
+
+  // polyline state
+  private plGouraud = false;
+  private plSemi = false;
+  private plHaveColor = false;
+  private plX = 0;
+  private plY = 0;
+  private plCol = 0;
+  private plPrevCol = 0;
+
+  // vertex scratch (up to 4 vertices)
+  private readonly px = new Int32Array(4);
+  private readonly py = new Int32Array(4);
+  private readonly pu = new Int32Array(4);
+  private readonly pv = new Int32Array(4);
+  private readonly pr = new Int32Array(4);
+  private readonly pg = new Int32Array(4);
+  private readonly pb = new Int32Array(4);
+  private readonly edge = new Int32Array(12);
+  private readonly edgeBias = new Int32Array(3);
+  private readonly copyLine = new Uint16Array(1024);
+  private primTextured = false;
+  private primGouraud = false;
+  private primSemi = false;
+  private primRaw = false;
+  private flatR = 0;
+  private flatG = 0;
+  private flatB = 0;
+
+  // ---- command timing ----
+  /** CPU cycle at which the GPU finishes everything queued so far. */
+  private busyUntil = 0;
+  /** Start times (CPU cycles) and word counts of commands still waiting in the 16-word FIFO. */
+  private readonly fifoStart = new Float64Array(16);
+  private readonly fifoWords = new Int32Array(16);
+  private fifoHead = 0;
+  private fifoCount = 0;
+  private pixAcc = 0;
+  private rowAcc = 0;
+  private extraTicks = 0;
+
+  // ---- video timing ----
+  private readonly evId: EventId;
+  private cpl = NTSC_CPL;
+  private lines = NTSC_LINES;
+  private frameLen = NTSC_CPL * NTSC_LINES;
+  private originCpu = 0;
+  private frameStartV = 0;
+  private nextPos = 0;
+  private hbl = false;
+  private vbl = false;
+  private field = 0;
+  private hx1 = 0;
+  private hx2 = 0;
+  private vy1 = 0;
+  private vy2 = 0;
+  private dotDiv = 10;
+
+  constructor(
+    private readonly sched: Scheduler,
+    private readonly irq: Interrupts,
+    private readonly timers: VideoTimingSink,
+  ) {
+    this.evId = sched.register('gpu-video', () => this.advance());
+    this.buildLenTable();
+    this.reset();
+  }
+
+  private buildLenTable(): void {
+    const t = this.lenTable;
+    t.fill(1);
+    t[0x02] = 3;
+    for (let c = 0x20; c < 0x40; c++) {
+      const nv = c & 8 ? 4 : 3;
+      const tex = c & 4 ? 1 : 0;
+      const gou = c & 0x10 ? nv - 1 : 0;
+      t[c] = 1 + nv + nv * tex + gou;
+    }
+    for (let c = 0x40; c < 0x60; c++) t[c] = c & 0x10 ? 4 : 3;
+    for (let c = 0x60; c < 0x80; c++) {
+      const size = (c >> 3) & 3;
+      t[c] = 2 + (c & 4 ? 1 : 0) + (size === 0 ? 1 : 0);
+    }
+    for (let c = 0x80; c < 0xa0; c++) t[c] = 4;
+    for (let c = 0xa0; c < 0xe0; c++) t[c] = 3;
+  }
+
+  // =====================================================================
+  // Reset
+  // =====================================================================
+
+  reset(): void {
+    this.vram.fill(0);
+    this.gp1Reset();
+    this.isPal = false;
+    this.cpl = NTSC_CPL;
+    this.lines = NTSC_LINES;
+    this.frameLen = this.cpl * this.lines;
+    this.originCpu = this.sched.now;
+    this.frameStartV = 0;
+    this.field = 0;
+    this.updateRanges();
+    this.hbl = 0 < this.hx1 || 0 >= this.hx2;
+    this.vbl = 0 < this.vy1 || 0 >= this.vy2;
+    this.timers.hblank(this.hbl);
+    this.timers.vblank(this.vbl);
+    this.nextPos = this.computeNext(0);
+    this.sched.scheduleAt(this.evId, this.eventTime(this.nextPos));
+    this.dotDiv = this.currentDivider();
+    this.timers.setDotClockDivider(this.dotDiv);
+  }
+
+  /** GP1(00h). Does not clear VRAM or touch the raster position. */
+  private gp1Reset(): void {
+    this.mode = MODE_CMD;
+    this.bufPos = 0;
+    this.rdActive = false;
+    this.irqFlag = false;
+    this.dmaDir = 0;
+    this.displayDisabled = true;
+    this.dispX = 0;
+    this.dispY = 0;
+    this.hx1Reg = 0x200;
+    this.hx2Reg = 0xc00;
+    this.vy1Reg = 0x10;
+    this.vy2Reg = 0x100;
+    this.hresSel = 0;
+    this.hres368 = false;
+    this.vres480 = false;
+    this.depth24 = false;
+    this.interlace = false;
+    this.reverse = false;
+    this.texDisableAllowed = false;
+    this.texDisable = false;
+    this.gpuReadLatch = 0;
+    this.setE1(0);
+    this.setE2(0);
+    this.setE3(0);
+    this.setE4(0);
+    this.setE5(0);
+    this.maskSet = this.maskCheck = false;
+    this.maskOr = 0;
+  }
+
+  // =====================================================================
+  // MMIO / DMA
+  // =====================================================================
+
+  read(addr: number, size: number): number {
+    const v = (addr & 4) === 0 ? this.gpuRead() : this.gpuStat();
+    if (size === 4) return v >>> 0;
+    const sh = (addr & 3) * 8;
+    return size === 2 ? (v >>> sh) & 0xffff : (v >>> sh) & 0xff;
+  }
+
+  write(addr: number, _size: number, value: number): void {
+    if ((addr & 4) === 0) this.gp0(value >>> 0);
+    else this.gp1(value >>> 0);
+  }
+
+  dmaRead(): number {
+    return this.gpuRead();
+  }
+
+  dmaWrite(value: number): void {
+    this.gp0(value >>> 0);
+  }
+
+  /** DREQ: earliest time the 16-word command FIFO has room for `words` more words. */
+  dmaReadyAt(words: number): number {
+    const now = this.sched.now;
+    if (this.mode !== MODE_CMD) return now; // parameters / image data of a running command
+    let queued = 0;
+    let t = now;
+    const starts = this.fifoStart;
+    const sizes = this.fifoWords;
+    for (let i = 0, h = this.fifoHead; i < this.fifoCount; i++, h = (h + 1) & 15) {
+      if (starts[h] > now) queued += sizes[h];
+    }
+    for (let i = 0, h = this.fifoHead; i < this.fifoCount && queued + words > 16; i++, h = (h + 1) & 15) {
+      if (starts[h] > now) {
+        queued -= sizes[h];
+        t = starts[h];
+      }
+    }
+    return t;
+  }
+
+  private gpuRead(): number {
+    if (this.rdActive) {
+      const vram = this.vram;
+      const lo = vram[(((this.rdY + this.rdRow) & 511) << 10) | ((this.rdX + this.rdCol) & 1023)];
+      this.stepRead();
+      const hi = vram[(((this.rdY + this.rdRow) & 511) << 10) | ((this.rdX + this.rdCol) & 1023)];
+      this.stepRead();
+      if (this.rdRemain <= 0) this.rdActive = false;
+      this.gpuReadLatch = ((hi << 16) | lo) >>> 0;
+    }
+    return this.gpuReadLatch;
+  }
+
+  private stepRead(): void {
+    this.rdRemain--;
+    if (++this.rdCol >= this.rdW) {
+      this.rdCol = 0;
+      this.rdRow++;
+    }
+  }
+
+  /** Full GPUSTAT. */
+  gpuStat(): number {
+    let s = this.e1 & 0x7ff;
+    if (this.maskSet) s |= 1 << 11;
+    if (this.maskCheck) s |= 1 << 12;
+    const il480 = this.interlace && this.vres480;
+    // bit 13: interlace field (1 when interlace is off)
+    if (!this.interlace || this.field === 1) s |= 1 << 13;
+    if (this.reverse) s |= 1 << 14;
+    if (this.texDisable) s |= 1 << 15;
+    if (this.hres368) s |= 1 << 16;
+    s |= this.hresSel << 17;
+    if (this.vres480) s |= 1 << 19;
+    if (this.isPal) s |= 1 << 20;
+    if (this.depth24) s |= 1 << 21;
+    if (this.interlace) s |= 1 << 22;
+    if (this.displayDisabled) s |= 1 << 23;
+    if (this.irqFlag) s |= 1 << 24;
+    const readyRecv = this.mode === MODE_CMD || this.mode === MODE_VRAM_WRITE || this.mode === MODE_POLYLINE;
+    const idle = this.sched.now >= this.busyUntil;
+    const readyCmd = (this.mode === MODE_CMD || this.mode === MODE_POLYLINE) && idle;
+    const readyRead = this.rdActive && idle;
+    if (readyCmd) s |= 1 << 26;
+    if (readyRead) s |= 1 << 27;
+    if (readyRecv) s |= 1 << 28;
+    s |= this.dmaDir << 29;
+    // bit 25: DMA data request
+    let req = false;
+    switch (this.dmaDir) {
+      case 1:
+        req = true;
+        break;
+      case 2:
+        req = readyRecv;
+        break;
+      case 3:
+        req = readyRead;
+        break;
+    }
+    if (req) s |= 1 << 25;
+    // bit 31: odd/even line (0 during vblank)
+    if (!this.vbl) {
+      if (il480) {
+        if (this.field === 1) s |= 0x80000000;
+      } else {
+        const line = Math.floor(this.currentPos() / this.cpl);
+        if (line & 1) s |= 0x80000000;
+      }
+    }
+    return s >>> 0;
+  }
+
+  // =====================================================================
+  // GP1
+  // =====================================================================
+
+  private gp1(w: number): void {
+    const cmd = w >>> 24;
+    const p = w & 0xffffff;
+    switch (cmd & 0x3f) {
+      case 0x00:
+        this.gp1Reset();
+        this.isPal = false;
+        this.applyMode();
+        this.updateRanges();
+        this.resync();
+        break;
+      case 0x01:
+        this.mode = MODE_CMD;
+        this.bufPos = 0;
+        this.rdActive = false;
+        this.fifoCount = 0;
+        break;
+      case 0x02:
+        this.irqFlag = false;
+        break;
+      case 0x03:
+        this.displayDisabled = (p & 1) !== 0;
+        break;
+      case 0x04:
+        this.dmaDir = p & 3;
+        break;
+      case 0x05:
+        this.dispX = p & 0x3ff;
+        this.dispY = (p >> 10) & 0x1ff;
+        break;
+      case 0x06:
+        this.hx1Reg = p & 0xfff;
+        this.hx2Reg = (p >> 12) & 0xfff;
+        this.updateRanges();
+        this.resync();
+        break;
+      case 0x07:
+        this.vy1Reg = p & 0x3ff;
+        this.vy2Reg = (p >> 10) & 0x3ff;
+        this.updateRanges();
+        this.resync();
+        break;
+      case 0x08: {
+        this.hresSel = p & 3;
+        this.vres480 = (p & 4) !== 0;
+        const pal = (p & 8) !== 0;
+        this.depth24 = (p & 0x10) !== 0;
+        this.interlace = (p & 0x20) !== 0;
+        this.hres368 = (p & 0x40) !== 0;
+        this.reverse = (p & 0x80) !== 0;
+        this.isPal = pal;
+        this.applyMode();
+        break;
+      }
+      case 0x09:
+        this.texDisableAllowed = (p & 1) !== 0;
+        break;
+      case 0x10: {
+        switch (p & 7) {
+          case 2:
+            this.gpuReadLatch = this.e2;
+            break;
+          case 3:
+            this.gpuReadLatch = this.e3;
+            break;
+          case 4:
+            this.gpuReadLatch = this.e4;
+            break;
+          case 5:
+            this.gpuReadLatch = this.e5;
+            break;
+          case 6:
+            this.gpuReadLatch = 0;
+            break;
+          case 7:
+            this.gpuReadLatch = 2;
+            break;
+          default:
+            break;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private currentDivider(): number {
+    return this.hres368 ? 7 : HDIV[this.hresSel];
+  }
+
+  /** Apply PAL/NTSC and resolution changes to timing. */
+  private applyMode(): void {
+    this.advance();
+    const cpl = this.isPal ? PAL_CPL : NTSC_CPL;
+    const lines = this.isPal ? PAL_LINES : NTSC_LINES;
+    if (cpl !== this.cpl || lines !== this.lines) {
+      const nowV = Math.floor(((this.sched.now - this.originCpu) * 11) / 7 + 1e-6);
+      let pos = nowV - this.frameStartV;
+      if (pos < 0) pos = 0;
+      let line = Math.floor(pos / this.cpl);
+      let r = pos - line * this.cpl;
+      if (line >= lines) line = lines - 1;
+      if (r >= cpl) r = cpl - 1;
+      this.cpl = cpl;
+      this.lines = lines;
+      this.frameLen = cpl * lines;
+      this.frameStartV = nowV - (line * cpl + r);
+      this.updateRanges();
+      this.resync();
+    }
+    const d = this.currentDivider();
+    if (d !== this.dotDiv) {
+      this.dotDiv = d;
+      this.timers.setDotClockDivider(d);
+    }
+  }
+
+  // =====================================================================
+  // Video timing
+  // =====================================================================
+
+  private updateRanges(): void {
+    const cpl = this.cpl;
+    this.hx1 = Math.min(this.hx1Reg, cpl);
+    this.hx2 = Math.min(this.hx2Reg, cpl);
+    this.vy1 = Math.min(this.vy1Reg, this.lines);
+    this.vy2 = Math.min(this.vy2Reg, this.lines);
+  }
+
+  private eventTime(pos: number): number {
+    return this.originCpu + ((this.frameStartV + pos) * 7) / 11;
+  }
+
+  /** Current raster position (video cycles since frame start). */
+  private currentPos(): number {
+    const v = Math.floor(((this.sched.now - this.originCpu) * 11) / 7 + 1e-6);
+    const p = v - this.frameStartV;
+    return p < 0 ? 0 : p >= this.frameLen ? this.frameLen - 1 : p;
+  }
+
+  /** Recompute hblank/vblank state at pos, firing transitions. */
+  private updateStates(p: number): void {
+    const cpl = this.cpl;
+    const line = Math.floor(p / cpl);
+    const r = p - line * cpl;
+    const h = r < this.hx1 || r >= this.hx2;
+    const v = line < this.vy1 || line >= this.vy2;
+    if (h !== this.hbl) {
+      this.hbl = h;
+      this.timers.hblank(h);
+    }
+    if (v !== this.vbl) {
+      this.vbl = v;
+      this.timers.vblank(v);
+      if (v) {
+        this.irq.raise(Irq.VBLANK);
+        if (this.onVblank) this.onVblank();
+      }
+    }
+  }
+
+  /** Earliest state-change candidate strictly after p (<= frameLen). */
+  private computeNext(p: number): number {
+    const cpl = this.cpl;
+    let best = this.frameLen;
+    const line = Math.floor(p / cpl);
+    const base = line * cpl;
+    const x1 = this.hx1;
+    const x2 = this.hx2;
+    if (x1 < x2) {
+      let c = base + x1;
+      if (c > p && c < best) best = c;
+      c = base + x2;
+      if (c > p && c < best) best = c;
+      c = base + cpl + x1;
+      if (c < best) best = c;
+    }
+    let c = this.vy1 * cpl;
+    if (c > p && c < best) best = c;
+    c = this.vy2 * cpl;
+    if (c > p && c < best) best = c;
+    return best;
+  }
+
+  /** Process all video events that are due and schedule the next one. */
+  private advance(): void {
+    const now = this.sched.now;
+    for (;;) {
+      const t = this.eventTime(this.nextPos);
+      if (t > now) {
+        this.sched.scheduleAt(this.evId, t);
+        return;
+      }
+      let p = this.nextPos;
+      if (p >= this.frameLen) {
+        this.frameStartV += this.frameLen;
+        p -= this.frameLen;
+        this.field ^= 1;
+      }
+      this.updateStates(p);
+      this.nextPos = this.computeNext(p);
+    }
+  }
+
+  /** Re-derive state and the next event after a timing register change. */
+  private resync(): void {
+    this.advance();
+    const p = this.currentPos();
+    this.updateStates(p);
+    this.nextPos = this.computeNext(p);
+    this.sched.scheduleAt(this.evId, this.eventTime(this.nextPos));
+  }
+
+  // =====================================================================
+  // GP0
+  // =====================================================================
+
+  private gp0(w: number): void {
+    if (this.mode === MODE_VRAM_WRITE) {
+      this.writeVramWord(w);
+      return;
+    }
+    if (this.mode === MODE_POLYLINE) {
+      this.polylineWord(w);
+      return;
+    }
+    const buf = this.buf;
+    if (this.bufPos === 0) {
+      const cmd = w >>> 24;
+      const need = this.lenTable[cmd];
+      if (need === 1) {
+        buf[0] = w;
+        this.execute();
+        return;
+      }
+      this.bufNeed = need;
+    }
+    buf[this.bufPos++] = w;
+    if (this.bufPos >= this.bufNeed) {
+      this.bufPos = 0;
+      this.execute();
+    }
+  }
+
+  private execute(): void {
+    const cmd = this.buf[0] >>> 24;
+    this.pixAcc = 0;
+    this.rowAcc = 0;
+    this.extraTicks = 0;
+    this.executeInner();
+    this.submit(this.lenTable[cmd], this.commandTicks(cmd));
+  }
+
+  /** GPU clock ticks (53.69 MHz) a command keeps the GPU busy; fitted to ps1-tests gpu/bandwidth. */
+  private commandTicks(cmd: number): number {
+    if (cmd < 0x20) return this.extraTicks;
+    if (cmd >= 0xa0) return 0;
+    if (cmd >= 0x80) return this.extraTicks;
+    if (cmd >= 0x40 && cmd < 0x60) return 46 + this.pixAcc * ((cmd & 2) !== 0 ? 1.4 : 1);
+    let rate = cmd < 0x60 ? 0.8 : 0.82;
+    if (((cmd & 2) !== 0 && (cmd & 4) === 0) || this.maskCheck) rate += 0.44;
+    if ((cmd & 4) !== 0) rate += this.texDepth === 2 ? (cmd < 0x60 ? 3.6 : 1.7) : this.texDepth === 1 ? 1.2 : 0.86;
+    return 46 + this.rowAcc * 7.8 + this.pixAcc * rate;
+  }
+
+  /**
+   * Queue a command of `words` FIFO words that keeps the GPU busy for `ticks`. The CPU is stalled
+   * while the 16-word command FIFO is full.
+   */
+  private submit(words: number, ticks: number): void {
+    if (ticks <= 0) return;
+    const sched = this.sched;
+    let now = sched.now;
+    // Commands that have started executing have left the FIFO.
+    while (this.fifoCount > 0 && this.fifoStart[this.fifoHead] <= now) {
+      this.fifoHead = (this.fifoHead + 1) & 15;
+      this.fifoCount--;
+    }
+    let queued = 0;
+    for (let i = 0, h = this.fifoHead; i < this.fifoCount; i++, h = (h + 1) & 15) queued += this.fifoWords[h];
+    while (queued + words > 16 && this.fifoCount > 0) {
+      const t = this.fifoStart[this.fifoHead];
+      if (t > now) now = t;
+      queued -= this.fifoWords[this.fifoHead];
+      this.fifoHead = (this.fifoHead + 1) & 15;
+      this.fifoCount--;
+    }
+    if (now > sched.now) sched.now = now;
+    const start = this.busyUntil > now ? this.busyUntil : now;
+    this.busyUntil = start + (ticks * 7) / 11;
+    if (this.fifoCount < 16) {
+      const slot = (this.fifoHead + this.fifoCount) & 15;
+      this.fifoStart[slot] = start;
+      this.fifoWords[slot] = words;
+      this.fifoCount++;
+    }
+  }
+
+  private executeInner(): void {
+    const buf = this.buf;
+    const w0 = buf[0];
+    const cmd = w0 >>> 24;
+    if (cmd < 0x20) {
+      if (cmd === 0x02) this.cmdFill();
+      else if (cmd === 0x01) this.clutKey = -1;
+      else if (cmd === 0x1f) {
+        if (!this.irqFlag) {
+          this.irqFlag = true;
+          this.irq.raise(Irq.GPU);
+        }
+      }
+    } else if (cmd < 0x40) {
+      this.cmdPolygon(cmd);
+    } else if (cmd < 0x60) {
+      this.cmdLine(cmd);
+    } else if (cmd < 0x80) {
+      this.cmdRect(cmd);
+    } else if (cmd < 0xa0) {
+      this.cmdCopy();
+    } else if (cmd < 0xc0) {
+      this.cmdCpuToVram();
+    } else if (cmd < 0xe0) {
+      this.cmdVramToCpu();
+    } else {
+      switch (cmd) {
+        case 0xe1:
+          this.setE1(w0);
+          break;
+        case 0xe2:
+          this.setE2(w0);
+          break;
+        case 0xe3:
+          this.setE3(w0);
+          break;
+        case 0xe4:
+          this.setE4(w0);
+          break;
+        case 0xe5:
+          this.setE5(w0);
+          break;
+        case 0xe6:
+          this.maskSet = (w0 & 1) !== 0;
+          this.maskCheck = (w0 & 2) !== 0;
+          this.maskOr = this.maskSet ? 0x8000 : 0;
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  private setE1(w: number): void {
+    this.e1 = w & 0x3fff;
+    this.texDisable = this.texDisableAllowed && (w & 0x800) !== 0;
+    this.applyE1();
+  }
+
+  private applyE1(): void {
+    const v = this.e1;
+    this.texBaseX = (v & 15) << 6;
+    this.texBaseY = ((v >> 4) & 1) << 8;
+    this.semiMode = (v >> 5) & 3;
+    const d = (v >> 7) & 3;
+    this.texDepth = d === 3 ? 2 : d;
+    this.ditherEnable = (v & 0x200) !== 0;
+    this.flipX = (v & 0x1000) !== 0;
+    this.flipY = (v & 0x2000) !== 0;
+  }
+
+  private setE2(w: number): void {
+    this.e2 = w & 0xfffff;
+    const mx = w & 31;
+    const my = (w >> 5) & 31;
+    const ox = (w >> 10) & 31;
+    const oy = (w >> 15) & 31;
+    this.twAndU = ~(mx << 3) & 0xff;
+    this.twAndV = ~(my << 3) & 0xff;
+    this.twOrU = ((ox & mx) << 3) & 0xff;
+    this.twOrV = ((oy & my) << 3) & 0xff;
+  }
+
+  private setE3(w: number): void {
+    this.clipX1 = w & 0x3ff;
+    this.clipY1 = (w >> 10) & 0x1ff;
+    this.e3 = w & 0xfffff;
+  }
+
+  private setE4(w: number): void {
+    this.e4 = w & 0xfffff;
+    this.clipX2 = Math.min(w & 0x3ff, 1023);
+    this.clipY2 = Math.min((w >> 10) & 0x3ff, 511);
+  }
+
+  private setE5(w: number): void {
+    this.e5 = w & 0x3fffff;
+    this.offX = sx11(w & 0x7ff);
+    this.offY = sx11((w >> 11) & 0x7ff);
+  }
+
+  // ---- fill / copy / transfers ----
+
+  private cmdFill(): void {
+    const buf = this.buf;
+    const c = buf[0];
+    const val = ((c & 0xff) >> 3) | (((c >> 8) & 0xff) >> 3 << 5) | (((c >> 16) & 0xff) >> 3 << 10);
+    const x = buf[1] & 0x3f0;
+    const y = (buf[1] >> 16) & 0x1ff;
+    const w = (((buf[2] & 0x3ff) + 0xf) & ~0xf) | 0;
+    const h = (buf[2] >> 16) & 0x1ff;
+    this.extraTicks = 46 + h * (w / 8 + 0.7);
+    const vram = this.vram;
+    for (let j = 0; j < h; j++) {
+      const row = ((y + j) & 511) << 10;
+      if (x + w <= 1024) {
+        vram.fill(val, row + x, row + x + w);
+      } else {
+        for (let i = 0; i < w; i++) vram[row | ((x + i) & 1023)] = val;
+      }
+    }
+  }
+
+  private cmdCopy(): void {
+    const buf = this.buf;
+    const sx = buf[1] & 0x3ff;
+    const sy = (buf[1] >> 16) & 0x1ff;
+    const dx = buf[2] & 0x3ff;
+    const dy = (buf[2] >> 16) & 0x1ff;
+    const w = ((((buf[3] & 0x3ff) - 1) & 0x3ff) + 1) | 0;
+    const h = ((((buf[3] >> 16) & 0x1ff) - 1) & 0x1ff) + 1;
+    const vram = this.vram;
+    const check = this.maskCheck;
+    const mo = this.maskOr;
+    this.extraTicks = 46 + w * h * 2.15;
+    const line = this.copyLine;
+    for (let j = 0; j < h; j++) {
+      const srow = ((sy + j) & 511) << 10;
+      const drow = ((dy + j) & 511) << 10;
+      // Hardware latches a line before writing it back (matters for overlapping copies).
+      for (let i = 0; i < w; i++) line[i] = vram[srow | ((sx + i) & 1023)];
+      for (let i = 0; i < w; i++) {
+        const di = drow | ((dx + i) & 1023);
+        if (check && vram[di] & 0x8000) continue;
+        vram[di] = line[i] | mo;
+      }
+    }
+  }
+
+  private cmdCpuToVram(): void {
+    const buf = this.buf;
+    this.wX = buf[1] & 0x3ff;
+    this.wY = (buf[1] >> 16) & 0x1ff;
+    const w = (((buf[2] & 0x3ff) - 1) & 0x3ff) + 1;
+    const h = ((((buf[2] >> 16) & 0x1ff) - 1) & 0x1ff) + 1;
+    this.wW = w;
+    this.wCol = 0;
+    this.wRow = 0;
+    this.wRemain = w * h;
+    this.mode = MODE_VRAM_WRITE;
+  }
+
+  private writeVramWord(w: number): void {
+    this.writeVramPixel(w & 0xffff);
+    if (this.wRemain > 0) this.writeVramPixel(w >>> 16);
+    if (this.wRemain <= 0) this.mode = MODE_CMD;
+  }
+
+  private writeVramPixel(val: number): void {
+    const i = (((this.wY + this.wRow) & 511) << 10) | ((this.wX + this.wCol) & 1023);
+    const vram = this.vram;
+    if (!(this.maskCheck && vram[i] & 0x8000)) vram[i] = val | this.maskOr;
+    this.wRemain--;
+    if (++this.wCol >= this.wW) {
+      this.wCol = 0;
+      this.wRow++;
+    }
+  }
+
+  private cmdVramToCpu(): void {
+    const buf = this.buf;
+    this.rdX = buf[1] & 0x3ff;
+    this.rdY = (buf[1] >> 16) & 0x1ff;
+    const w = (((buf[2] & 0x3ff) - 1) & 0x3ff) + 1;
+    const h = ((((buf[2] >> 16) & 0x1ff) - 1) & 0x1ff) + 1;
+    this.rdW = w;
+    this.rdCol = 0;
+    this.rdRow = 0;
+    this.rdRemain = w * h;
+    this.rdActive = true;
+  }
+
+  // =====================================================================
+  // Primitive commands
+  // =====================================================================
+
+  private cmdPolygon(cmd: number): void {
+    const buf = this.buf;
+    const nv = cmd & 8 ? 4 : 3;
+    const gouraud = (cmd & 0x10) !== 0;
+    const textured = (cmd & 4) !== 0;
+    const semi = (cmd & 2) !== 0;
+    const raw = (cmd & 1) !== 0;
+    const ox = this.offX;
+    const oy = this.offY;
+    let p = 1;
+    const c0 = buf[0] & 0xffffff;
+    for (let i = 0; i < nv; i++) {
+      const col = i > 0 && gouraud ? buf[p++] : c0;
+      const xy = buf[p++];
+      this.px[i] = sx11(xy & 0x7ff) + ox;
+      this.py[i] = sx11((xy >> 16) & 0x7ff) + oy;
+      this.pr[i] = col & 0xff;
+      this.pg[i] = (col >> 8) & 0xff;
+      this.pb[i] = (col >> 16) & 0xff;
+      if (textured) {
+        const uv = buf[p++];
+        this.pu[i] = uv & 0xff;
+        this.pv[i] = (uv >> 8) & 0xff;
+        if (i === 0) {
+          const clut = uv >>> 16;
+          this.clutAttr = clut;
+        } else if (i === 1) {
+          this.e1 = (this.e1 & ~0x1ff) | ((uv >>> 16) & 0x1ff);
+          this.texDisable = this.texDisableAllowed && ((uv >>> 16) & 0x800) !== 0;
+          this.applyE1();
+        }
+      }
+    }
+    if (textured) this.updateClut();
+    this.primTextured = textured;
+    this.primGouraud = gouraud;
+    this.primSemi = semi;
+    this.primRaw = raw;
+    this.flatR = c0 & 0xff;
+    this.flatG = (c0 >> 8) & 0xff;
+    this.flatB = (c0 >> 16) & 0xff;
+    this.ditherNow = this.ditherEnable && (gouraud || (textured && !raw));
+    this.drawTriangle(0, 1, 2);
+    if (nv === 4) this.drawTriangle(1, 2, 3);
+  }
+
+  private drawTriangle(a: number, b: number, c: number): void {
+    const px = this.px;
+    const py = this.py;
+    let x0 = px[a];
+    let y0 = py[a];
+    let x1 = px[b];
+    let y1 = py[b];
+    let x2 = px[c];
+    let y2 = py[c];
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if (area === 0) return;
+    const minX = Math.min(x0, x1, x2);
+    const maxX = Math.max(x0, x1, x2);
+    const minY = Math.min(y0, y1, y2);
+    const maxY = Math.max(y0, y1, y2);
+    if (maxX - minX > 1023 || maxY - minY > 511) return;
+    if (area < 0) {
+      const t = b;
+      b = c;
+      c = t;
+      x1 = px[b];
+      y1 = py[b];
+      x2 = px[c];
+      y2 = py[c];
+      area = -area;
+    }
+    const yStart = Math.max(minY, this.clipY1);
+    const yEnd = Math.min(maxY, this.clipY2);
+    const cx1 = this.clipX1;
+    const cx2 = this.clipX2;
+    if (yStart > yEnd || Math.max(minX, cx1) > Math.min(maxX, cx2)) return;
+
+    // edges v0->v1, v1->v2, v2->v0
+    const ed = this.edge;
+    const bias = this.edgeBias;
+    ed[0] = x0;
+    ed[1] = y0;
+    ed[2] = x1 - x0;
+    ed[3] = y1 - y0;
+    ed[4] = x1;
+    ed[5] = y1;
+    ed[6] = x2 - x1;
+    ed[7] = y2 - y1;
+    ed[8] = x2;
+    ed[9] = y2;
+    ed[10] = x0 - x2;
+    ed[11] = y0 - y2;
+    for (let e = 0; e < 3; e++) {
+      const dx = ed[e * 4 + 2];
+      const dy = ed[e * 4 + 3];
+      bias[e] = dy < 0 || (dy === 0 && dx > 0) ? 0 : -1;
+    }
+
+    const textured = this.primTextured;
+    const gouraud = this.primGouraud;
+    const raw = this.primRaw;
+
+    // Attribute interpolation: 12.12 fixed point like the hardware (24 fractional bits, wrapping
+    // 32-bit accumulators). Plane equations are evaluated relative to the first vertex.
+    const ia = a, ib = b, ic = c;
+    const ax = px[ia], ay = py[ia];
+    const bx = px[ib], by = py[ib];
+    const cxx = px[ic], cyy = py[ic];
+    const denom = (bx - ax) * (cyy - by) - (cxx - bx) * (by - ay);
+    const bsx = bx - ax, bsy = by - ay, csx = cxx - bx, csy = cyy - by;
+    let u = 0, v = 0, dudx = 0, dudy = 0, dvdx = 0, dvdy = 0, u00 = 0, v00 = 0;
+    const pu = this.pu, pv = this.pv, pr = this.pr, pg = this.pg, pb = this.pb;
+    if (textured) {
+      const du1 = pu[ib] - pu[ia], du2 = pu[ic] - pu[ib];
+      const dv1 = pv[ib] - pv[ia], dv2 = pv[ic] - pv[ib];
+      dudx = (Math.trunc(((du1 * csy - du2 * bsy) * 4096) / denom) * 4096) | 0;
+      dudy = (Math.trunc(((du1 * csx - du2 * bsx) * 4096) / -denom) * 4096) | 0;
+      dvdx = (Math.trunc(((dv1 * csy - dv2 * bsy) * 4096) / denom) * 4096) | 0;
+      dvdy = (Math.trunc(((dv1 * csx - dv2 * bsx) * 4096) / -denom) * 4096) | 0;
+      u00 = ((pu[ia] << 24) + 0x800000) | 0;
+      v00 = ((pv[ia] << 24) + 0x800000) | 0;
+    }
+    let r = 0, g = 0, bl = 0, drdx = 0, drdy = 0, dgdx = 0, dgdy = 0, dbdx = 0, dbdy = 0;
+    let r0 = 0, g0 = 0, b0 = 0;
+    if (gouraud) {
+      const dr1 = pr[ib] - pr[ia], dr2 = pr[ic] - pr[ib];
+      const dg1 = pg[ib] - pg[ia], dg2 = pg[ic] - pg[ib];
+      const db1 = pb[ib] - pb[ia], db2 = pb[ic] - pb[ib];
+      drdx = (Math.trunc(((dr1 * csy - dr2 * bsy) * 4096) / denom) * 4096) | 0;
+      drdy = (Math.trunc(((dr1 * csx - dr2 * bsx) * 4096) / -denom) * 4096) | 0;
+      dgdx = (Math.trunc(((dg1 * csy - dg2 * bsy) * 4096) / denom) * 4096) | 0;
+      dgdy = (Math.trunc(((dg1 * csx - dg2 * bsx) * 4096) / -denom) * 4096) | 0;
+      dbdx = (Math.trunc(((db1 * csy - db2 * bsy) * 4096) / denom) * 4096) | 0;
+      dbdy = (Math.trunc(((db1 * csx - db2 * bsx) * 4096) / -denom) * 4096) | 0;
+      r0 = ((pr[ia] << 24) + 0x800000) | 0;
+      g0 = ((pg[ia] << 24) + 0x800000) | 0;
+      b0 = ((pb[ia] << 24) + 0x800000) | 0;
+    }
+    const baseSemi = this.primSemi;
+    const flatR = this.flatR, flatG = this.flatG, flatB = this.flatB;
+
+    for (let y = yStart; y <= yEnd; y++) {
+      let xl = cx1;
+      let xr = cx2;
+      for (let e = 0; e < 3; e++) {
+        const k = e << 2;
+        const dyk = ed[k + 3];
+        const C = ed[k + 2] * (y - ed[k + 1]) + dyk * ed[k] + bias[e];
+        if (dyk > 0) {
+          const t = Math.floor(C / dyk);
+          if (t < xr) xr = t;
+        } else if (dyk < 0) {
+          const t = -Math.floor(C / -dyk);
+          if (t > xl) xl = t;
+        } else if (C < 0) {
+          xl = 1;
+          xr = 0;
+          break;
+        }
+      }
+      if (xl > xr) continue;
+      this.rowAcc++;
+      this.pixAcc += xr - xl + 1;
+      const ox = xl - ax;
+      const oy = y - ay;
+      if (textured) {
+        u = (u00 + Math.imul(dudx, ox) + Math.imul(dudy, oy)) | 0;
+        v = (v00 + Math.imul(dvdx, ox) + Math.imul(dvdy, oy)) | 0;
+      }
+      if (gouraud) {
+        r = (r0 + Math.imul(drdx, ox) + Math.imul(drdy, oy)) | 0;
+        g = (g0 + Math.imul(dgdx, ox) + Math.imul(dgdy, oy)) | 0;
+        bl = (b0 + Math.imul(dbdx, ox) + Math.imul(dbdy, oy)) | 0;
+      }
+      for (let x = xl; x <= xr; x++) {
+        let cr: number, cg: number, cb: number;
+        if (gouraud) {
+          cr = r >>> 24;
+          cg = g >>> 24;
+          cb = bl >>> 24;
+          r = (r + drdx) | 0;
+          g = (g + dgdx) | 0;
+          bl = (bl + dbdx) | 0;
+        } else {
+          cr = flatR;
+          cg = flatG;
+          cb = flatB;
+        }
+        if (textured) {
+          const t = this.fetchTexel(u >>> 24, v >>> 24);
+          u = (u + dudx) | 0;
+          v = (v + dvdx) | 0;
+          if (t === 0) continue;
+          const semi = baseSemi && (t & 0x8000) !== 0;
+          if (raw) {
+            this.plot(x, y, (t & 31) << 3, ((t >> 5) & 31) << 3, ((t >> 10) & 31) << 3, semi);
+          } else {
+            let tr = ((t & 31) * cr) >> 4;
+            let tg = (((t >> 5) & 31) * cg) >> 4;
+            let tb = (((t >> 10) & 31) * cb) >> 4;
+            if (tr > 255) tr = 255;
+            if (tg > 255) tg = 255;
+            if (tb > 255) tb = 255;
+            this.plot(x, y, tr, tg, tb, semi);
+          }
+        } else {
+          this.plot(x, y, cr, cg, cb, baseSemi);
+        }
+      }
+    }
+  }
+
+  /**
+   * The GPU latches the CLUT when the CLUT attribute (or colour depth) changes or the texture
+   * cache is cleared; later VRAM writes to the CLUT are not seen until it is reloaded.
+   */
+  private updateClut(): void {
+    const d = this.texDepth;
+    if (d === 2) return;
+    const key = this.clutAttr;
+    const n = d === 0 ? 16 : 256;
+    if (key === this.clutKey && n <= this.clutCount) return;
+    this.clutKey = key;
+    this.clutCount = n;
+    const x = (this.clutAttr & 0x3f) << 4;
+    const row = ((this.clutAttr >> 6) & 0x1ff) << 10;
+    const vram = this.vram;
+    const cache = this.clutCache;
+    for (let i = 0; i < n; i++) cache[i] = vram[row | ((x + i) & 1023)];
+  }
+
+  /** Fetch a texel (CLUT resolved) honouring the texture window. Returns the raw 16-bit colour. */
+  private fetchTexel(u: number, v: number): number {
+    u = (u & 0xff & this.twAndU) | this.twOrU;
+    v = (v & 0xff & this.twAndV) | this.twOrV;
+    const vram = this.vram;
+    const row = ((this.texBaseY + v) & 511) << 10;
+    switch (this.texDepth) {
+      case 0: {
+        const w = vram[row | ((this.texBaseX + (u >> 2)) & 1023)];
+        const idx = (w >> ((u & 3) << 2)) & 15;
+        return this.clutCache[idx];
+      }
+      case 1: {
+        const w = vram[row | ((this.texBaseX + (u >> 1)) & 1023)];
+        const idx = (w >> ((u & 1) << 3)) & 255;
+        return this.clutCache[idx];
+      }
+      default:
+        return vram[row | ((this.texBaseX + u) & 1023)];
+    }
+  }
+
+  /** Final pixel write: mask check, dither, semi-transparency, mask set. r,g,b are 0..255. */
+  private plot(x: number, y: number, r: number, g: number, b: number, semi: boolean): void {
+    const vram = this.vram;
+    const i = (y << 10) | x;
+    const d = vram[i];
+    if (this.maskCheck && d & 0x8000) return;
+    if (this.ditherNow) {
+      const o = DITHER[((y & 3) << 2) | (x & 3)];
+      r += o;
+      g += o;
+      b += o;
+      if (r < 0) r = 0;
+      else if (r > 255) r = 255;
+      if (g < 0) g = 0;
+      else if (g > 255) g = 255;
+      if (b < 0) b = 0;
+      else if (b > 255) b = 255;
+    }
+    r >>= 3;
+    g >>= 3;
+    b >>= 3;
+    if (semi) {
+      const br = d & 31;
+      const bg = (d >> 5) & 31;
+      const bb = (d >> 10) & 31;
+      switch (this.semiMode) {
+        case 0:
+          r = (br + r) >> 1;
+          g = (bg + g) >> 1;
+          b = (bb + b) >> 1;
+          break;
+        case 1:
+          r += br;
+          g += bg;
+          b += bb;
+          if (r > 31) r = 31;
+          if (g > 31) g = 31;
+          if (b > 31) b = 31;
+          break;
+        case 2:
+          r = br - r;
+          g = bg - g;
+          b = bb - b;
+          if (r < 0) r = 0;
+          if (g < 0) g = 0;
+          if (b < 0) b = 0;
+          break;
+        default:
+          r = br + (r >> 2);
+          g = bg + (g >> 2);
+          b = bb + (b >> 2);
+          if (r > 31) r = 31;
+          if (g > 31) g = 31;
+          if (b > 31) b = 31;
+          break;
+      }
+    }
+    vram[i] = r | (g << 5) | (b << 10) | this.maskOr;
+  }
+
+  // ---- rectangles ----
+
+  private cmdRect(cmd: number): void {
+    const buf = this.buf;
+    const textured = (cmd & 4) !== 0;
+    const semi = (cmd & 2) !== 0;
+    const raw = (cmd & 1) !== 0;
+    const size = (cmd >> 3) & 3;
+    const c = buf[0];
+    const cr = c & 0xff;
+    const cg = (c >> 8) & 0xff;
+    const cb = (c >> 16) & 0xff;
+    const xy = buf[1];
+    const x = sx11(xy & 0x7ff) + this.offX;
+    const y = sx11((xy >> 16) & 0x7ff) + this.offY;
+    let p = 2;
+    let u0 = 0;
+    let v0 = 0;
+    if (textured) {
+      const uv = buf[p++];
+      u0 = uv & 0xff;
+      v0 = (uv >> 8) & 0xff;
+      const clut = uv >>> 16;
+      this.clutAttr = clut;
+      this.updateClut();
+    }
+    let w: number;
+    let h: number;
+    if (size === 0) {
+      const wh = buf[p];
+      w = wh & 0x3ff;
+      h = (wh >> 16) & 0x1ff;
+    } else {
+      w = h = size === 1 ? 1 : size === 2 ? 8 : 16;
+    }
+    this.ditherNow = false;
+    let xs = x;
+    let xe = x + w - 1;
+    let ys = y;
+    let ye = y + h - 1;
+    if (xs < this.clipX1) xs = this.clipX1;
+    if (xe > this.clipX2) xe = this.clipX2;
+    if (ys < this.clipY1) ys = this.clipY1;
+    if (ye > this.clipY2) ye = this.clipY2;
+    if (xs > xe || ys > ye) return;
+    this.rowAcc = ye - ys + 1;
+    this.pixAcc = this.rowAcc * (xe - xs + 1);
+    const flipX = this.flipX;
+    const flipY = this.flipY;
+    for (let py = ys; py <= ye; py++) {
+      const dy = py - y;
+      const v = (flipY ? v0 - dy : v0 + dy) & 0xff;
+      for (let px = xs; px <= xe; px++) {
+        if (!textured) {
+          this.plot(px, py, cr, cg, cb, semi);
+          continue;
+        }
+        const dx = px - x;
+        const u = (flipX ? u0 + 1 - dx : u0 + dx) & 0xff; // hardware samples one texel to the right when flipped
+        const t = this.fetchTexel(u, v);
+        if (t === 0) continue;
+        const s = semi && (t & 0x8000) !== 0;
+        if (raw) {
+          this.plot(px, py, (t & 31) << 3, ((t >> 5) & 31) << 3, ((t >> 10) & 31) << 3, s);
+        } else {
+          let tr = ((t & 31) * cr) >> 4;
+          let tg = (((t >> 5) & 31) * cg) >> 4;
+          let tb = (((t >> 10) & 31) * cb) >> 4;
+          if (tr > 255) tr = 255;
+          if (tg > 255) tg = 255;
+          if (tb > 255) tb = 255;
+          this.plot(px, py, tr, tg, tb, s);
+        }
+      }
+    }
+  }
+
+  // ---- lines ----
+
+  private cmdLine(cmd: number): void {
+    const buf = this.buf;
+    const gouraud = (cmd & 0x10) !== 0;
+    const poly = (cmd & 8) !== 0;
+    const semi = (cmd & 2) !== 0;
+    const c0 = buf[0] & 0xffffff;
+    let p = 1;
+    const v0 = buf[p++];
+    const c1 = gouraud ? buf[p++] & 0xffffff : c0;
+    const v1 = buf[p++];
+    const x0 = sx11(v0 & 0x7ff) + this.offX;
+    const y0 = sx11((v0 >> 16) & 0x7ff) + this.offY;
+    const x1 = sx11(v1 & 0x7ff) + this.offX;
+    const y1 = sx11((v1 >> 16) & 0x7ff) + this.offY;
+    this.ditherNow = this.ditherEnable;
+    this.drawLine(x0, y0, c0, x1, y1, c1, semi);
+    if (poly) {
+      this.mode = MODE_POLYLINE;
+      this.plGouraud = gouraud;
+      this.plSemi = semi;
+      this.plHaveColor = false;
+      this.plX = x1;
+      this.plY = y1;
+      this.plPrevCol = c1;
+      this.plCol = c1;
+    }
+  }
+
+  private polylineWord(w: number): void {
+    if (!(this.plGouraud && this.plHaveColor) && (w & 0xf000f000) >>> 0 === 0x50005000) {
+      this.mode = MODE_CMD;
+      return;
+    }
+    if (this.plGouraud && !this.plHaveColor) {
+      this.plCol = w & 0xffffff;
+      this.plHaveColor = true;
+      return;
+    }
+    this.plHaveColor = false;
+    const x = sx11(w & 0x7ff) + this.offX;
+    const y = sx11((w >> 16) & 0x7ff) + this.offY;
+    this.ditherNow = this.ditherEnable;
+    const c1 = this.plGouraud ? this.plCol : this.plPrevCol;
+    this.pixAcc = 0;
+    this.drawLine(this.plX, this.plY, this.plPrevCol, x, y, c1, this.plSemi);
+    this.submit(2, 46 + this.pixAcc * (this.plSemi ? 1.4 : 1));
+    this.plX = x;
+    this.plY = y;
+    this.plPrevCol = c1;
+  }
+
+  private drawLine(x0: number, y0: number, c0: number, x1: number, y1: number, c1: number, semi: boolean): void {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+    if (adx > 1023 || ady > 511) return;
+    // Hardware draws left to right.
+    if (dx < 0) {
+      let t = x0;
+      x0 = x1;
+      x1 = t;
+      t = y0;
+      y0 = y1;
+      y1 = t;
+      t = c0;
+      c0 = c1;
+      c1 = t;
+      dx = -dx;
+      dy = y1 - y0;
+    }
+    const k = Math.max(adx, ady);
+    const r0 = c0 & 0xff;
+    const g0 = (c0 >> 8) & 0xff;
+    const b0 = (c0 >> 16) & 0xff;
+    const cx1 = this.clipX1;
+    const cx2 = this.clipX2;
+    const cy1 = this.clipY1;
+    const cy2 = this.clipY2;
+    if (k === 0) {
+      if (x0 >= cx1 && x0 <= cx2 && y0 >= cy1 && y0 <= cy2) this.plot(x0, y0, r0, g0, b0, semi);
+      return;
+    }
+    // 32.32 fixed point coordinates, 12 fractional bits for the colours.
+    const bk = BigInt(k);
+    const bdx = (BigInt(dx) << 32n);
+    const bdy = (BigInt(dy) << 32n);
+    const stepX = Number((bdx + bk - 1n) / bk);
+    const stepY = Number((bdy < 0n ? bdy - (bk - 1n) : bdy + (bk - 1n)) / bk);
+    let fx = x0 * 4294967296 + 2147483648;
+    let fy = y0 * 4294967296 + 2147483648;
+    fx -= 1024;
+    if (stepY < 0) fy -= 1024;
+    const dr = Math.trunc((((c1 & 0xff) - r0) * 4096) / k);
+    const dg = Math.trunc(((((c1 >> 8) & 0xff) - g0) * 4096) / k);
+    const db = Math.trunc(((((c1 >> 16) & 0xff) - b0) * 4096) / k);
+    let fr = r0 * 4096 + 2048;
+    let fg = g0 * 4096 + 2048;
+    let fb = b0 * 4096 + 2048;
+    this.pixAcc += k + 1;
+    for (let i = 0; i <= k; i++) {
+      const x = Math.floor(fx / 4294967296);
+      const y = Math.floor(fy / 4294967296);
+      if (x >= cx1 && x <= cx2 && y >= cy1 && y <= cy2) this.plot(x, y, fr >> 12, fg >> 12, fb >> 12, semi);
+      fx += stepX;
+      fy += stepY;
+      fr += dr;
+      fg += dg;
+      fb += db;
+    }
+  }
+
+  // =====================================================================
+  // Display output
+  // =====================================================================
+
+  renderFrame(out: Uint32Array): DisplayFrame {
+    const div = this.currentDivider();
+    const width = this.hres368 ? 368 : HRES[this.hresSel];
+    const il = this.interlace && this.vres480;
+    const scale = il ? 2 : 1;
+    const height = (this.isPal ? 256 : 240) * scale;
+    const total = width * height;
+    out.fill(0xff000000, 0, total);
+    if (this.displayDisabled) return { width, height, blank: true };
+
+    const originX = 608;
+    const originY = this.isPal ? 35 : 16;
+    const cx0 = Math.floor((this.hx1Reg - originX) / div);
+    const cx1 = Math.ceil((this.hx2Reg - originX) / div);
+    const colStart = Math.max(0, cx0);
+    const colEnd = Math.min(width, cx1);
+    const ry0 = (this.vy1Reg - originY) * scale;
+    const ry1 = (this.vy2Reg - originY) * scale;
+    const rowStart = Math.max(0, ry0);
+    const rowEnd = Math.min(height, ry1);
+    if (colStart >= colEnd || rowStart >= rowEnd) return { width, height, blank: false };
+
+    const vram = this.vram;
+    const srcCol0 = this.dispX + (colStart - cx0);
+    if (!this.depth24) {
+      for (let r = rowStart; r < rowEnd; r++) {
+        const vy = (this.dispY + r - ry0) & 511;
+        const rowBase = vy << 10;
+        let o = r * width + colStart;
+        for (let c = colStart, sc = srcCol0; c < colEnd; c++, sc++) {
+          const px = vram[rowBase | (sc & 1023)];
+          const rr = px & 31;
+          const gg = (px >> 5) & 31;
+          const bb = (px >> 10) & 31;
+          out[o++] =
+            0xff000000 |
+            (((bb << 3) | (bb >> 2)) << 16) |
+            (((gg << 3) | (gg >> 2)) << 8) |
+            ((rr << 3) | (rr >> 2));
+        }
+      }
+    } else {
+      const v8 = this.vram8;
+      for (let r = rowStart; r < rowEnd; r++) {
+        const vy = (this.dispY + r - ry0) & 511;
+        const rowBase = vy << 11;
+        let o = r * width + colStart;
+        let bx = this.dispX * 2 + (colStart - cx0) * 3;
+        for (let c = colStart; c < colEnd; c++, bx += 3) {
+          const rr = v8[rowBase | (bx & 2047)];
+          const gg = v8[rowBase | ((bx + 1) & 2047)];
+          const bb = v8[rowBase | ((bx + 2) & 2047)];
+          out[o++] = 0xff000000 | (bb << 16) | (gg << 8) | rr;
+        }
+      }
+    }
+    return { width, height, blank: false };
+  }
+}

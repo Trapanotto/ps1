@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.bin
+*.BIN
+*.cue
+*.iso
+*.exe
+out/
+roms/
