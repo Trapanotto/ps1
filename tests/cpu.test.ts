@@ -564,6 +564,60 @@ describe('Instruction cache and timing', () => {
     expect(cached).toBe(151 + 6);
   });
 
+  /** Cycles per iteration of a cached loop body: difference between 200 and 100 iterations. */
+  const perIteration = (body: (n: number) => number[], stopIdx: number): number => {
+    const t = [100, 200].map((n) => {
+      const m = machine();
+      m.bus.write32(0xfffe0130, 0x800);
+      start(m, body(n), PROG);
+      return runUntil(m, PROG + stopIdx * 4);
+    });
+    return (t[1] - t[0]) / 100;
+  };
+  const lhu = (rt: number, off: number, base: number) => I(0x25, base, rt, off);
+  const sh = (rt: number, off: number, base: number) => I(0x29, base, rt, off);
+  const andi = (rt: number, rs: number, imm: number) => I(0xc, rs, rt, imm);
+
+  it('write buffer: a RAM load after a store waits for RAM (dma/chain-looping: 16 cycles per iteration)', () => {
+    const body = (n: number) => [
+      addiu(3, 0, 0),
+      addiu(6, 0, n),
+      lui(5, 0x8010),
+      lw(4, 0, 5), // loop:
+      nop,
+      addu(4, 3, 4),
+      addiu(3, 3, 1),
+      sw(4, 0, 5),
+      bne(3, 6, -6),
+      nop,
+      self,
+      nop,
+    ];
+    expect(perIteration(body, 10)).toBe(16);
+  });
+
+  it('write buffer: an I/O load right after a store waits for the buffer (timers histogram loop: 19 cycles)', () => {
+    // ps1-tests timers readTimerValues: lhu io, addiu, andi, sll, addu, lhu ram, andi, addiu, bne, sh
+    const body = (n: number) => [
+      addiu(3, 0, n),
+      lui(5, 0x1f80),
+      lui(15, 0x8010),
+      lhu(2, 0x1120, 5), // loop:
+      addiu(3, 3, -1),
+      andi(2, 2, 0xffff),
+      sll(2, 2, 1),
+      addu(2, 15, 2),
+      lhu(4, 0, 2),
+      andi(3, 3, 0xffff),
+      addiu(4, 4, 1),
+      bne(3, 0, -9),
+      sh(4, 0, 2),
+      self,
+      nop,
+    ];
+    expect(perIteration(body, 13)).toBe(19);
+  });
+
   it('cache disabled in cache control means uncached fetches', () => {
     const m = machine();
     start(m, loop(PROG), PROG);

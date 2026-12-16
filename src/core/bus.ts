@@ -24,8 +24,12 @@
  *    8-bit bus: byte = first, half = first + seq, word = first + 3*seq;
  *    16-bit bus: byte = half = first, word = first + seq.
  *  - LWL/LWR/SWL/SWR access only the bytes they need (timing and I/O).
- *  - Writes cost no extra cycles: the R3000A has a 4-deep write queue that
- *    hides write latency; write-queue-full stalls are not modelled.
+ *  - Stores go into the write buffer and cost the CPU nothing by themselves.
+ *    Each RAM write keeps RAM busy for RAM_WRITE_CYCLES; it has left the
+ *    buffer WB_HANDOFF_CYCLES after it starts. A RAM load waits for RAM to be
+ *    free; any other non-scratchpad load (I/O, BIOS, EXP) waits until the
+ *    buffer is empty; scratchpad and KSEG2 loads never wait. Instruction
+ *    fetches do not wait. A full buffer (4 entries) is not modelled.
  *
  * I/O data path (from the cpu/io-access-bitwidth hardware log):
  *  - SB/SH put the whole register on the data bus. Internal 32-bit-bus
@@ -69,6 +73,13 @@ export const RAM_READ_CYCLES = 4;
  * hardware, i.e. the lw waits for the previous iteration's sw to leave the buffer.
  */
 export const RAM_WRITE_CYCLES = 8;
+/**
+ * Cycles after a buffered RAM write starts until it has left the write buffer
+ * (RAM itself stays busy for RAM_WRITE_CYCLES). Non-RAM reads wait for the
+ * buffer to be empty. Fitted to the ps1-tests timers histogram loop (I/O read
+ * right after a store, see header).
+ */
+export const WB_HANDOFF_CYCLES = 4;
 export const IO_READ_CYCLES = 2;
 /** Uncached instruction fetch from RAM: total ~4 cycles per instruction (Mednafen measurement), i.e. 3 extra. */
 export const RAM_FETCH_CYCLES = 3;
@@ -264,6 +275,13 @@ export class Bus {
     sched.now += RAM_READ_CYCLES;
   }
 
+  /** Non-RAM read: waits until the write buffer is empty (reads cannot overtake queued writes). */
+  private wbWaitEmpty(): void {
+    this.wbSync();
+    const t = this.wbUntil - (RAM_WRITE_CYCLES - WB_HANDOFF_CYCLES);
+    if (t > this.sched.now) this.sched.now = t;
+  }
+
   /**
    * RAM write: goes into the 4-entry write buffer and is written in the background,
    * RAM_WRITE_CYCLES per entry. The CPU only stalls when the buffer is full.
@@ -384,6 +402,11 @@ export class Bus {
       const o = p & 0x3ff;
       return size === 4 ? this.scratch32[o >>> 2] >>> 0 : size === 2 ? this.scratch16[o >>> 1] : this.scratch[o];
     }
+    if (p >= 0xfffe0000) {
+      // KSEG2 cache control area (inside the CPU: no bus cycle).
+      return p === 0xfffe0130 ? this.cacheCtrl >>> 0 : 0;
+    }
+    this.wbWaitEmpty();
     if (p >= 0x1f801000 && p < 0x1f802000) return this.ioRead(p, size);
     const si = SIZE_IDX[size];
     if (p >= 0x1fc00000 && p < 0x1fc80000) {
@@ -403,10 +426,6 @@ export class Bus {
     if (p >= 0x1fa00000 && p < 0x1fc00000) {
       sched.now += this.regionCost[R_EXP3 * 3 + si];
       return this.exp3Read(p, size);
-    }
-    if (p >= 0xfffe0000) {
-      // KSEG2 cache control area.
-      return p === 0xfffe0130 ? this.cacheCtrl >>> 0 : 0;
     }
     this.err = true;
     return 0;

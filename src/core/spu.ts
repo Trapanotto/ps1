@@ -11,6 +11,15 @@ import type { Interrupts } from './irq';
 const RAM_BYTES = 0x80000;
 const RAM_HALF = 0x40000;
 const NVOICES = 24;
+/** Transfer FIFO depth (halfwords). */
+const FIFO_HALFWORDS = 32;
+/**
+ * CPU cycles the SPU needs to move one halfword between its transfer FIFO and
+ * sound RAM. Not documented; chosen so a 16-word DMA block takes ~256 cycles
+ * (ps1-tests spu/memory-transfer needs a 1 KiB DMA to still measure > 1638 cycles after the BIOS syscall latency before its timer starts, and to
+ * leave the CPU running between blocks).
+ */
+const HALFWORD_CYCLES = 8;
 
 // Register indices (offset >> 1)
 const R_MAINVOL = 0xc0;
@@ -100,6 +109,8 @@ export class Spu implements MmioDevice, DmaPort {
   readonly vAddr = new Int32Array(NVOICES); // byte address of current block
   readonly vRepeat = new Int32Array(NVOICES); // byte address
   readonly vFlags = new Uint8Array(NVOICES);
+  /** Voice has been keyed on since reset: its ADPCM stream keeps running even when the envelope is Off. */
+  readonly vStarted = new Uint8Array(NVOICES);
   /** Per voice 32 entries: 3 history samples + 28 decoded samples. */
   readonly vBuf = new Int16Array(NVOICES * 32);
   readonly vOut = new Int32Array(NVOICES);
@@ -116,6 +127,8 @@ export class Spu implements MmioDevice, DmaPort {
   private irqHalf = 0;
   private tAddr = 0;
   private capIdx = 0;
+  /** Time (CPU cycles) at which the transfer FIFO has drained into sound RAM. */
+  private fifoEnd = 0;
 
   private noiseLevel = 0;
   private noiseTimer = 0;
@@ -166,6 +179,7 @@ export class Spu implements MmioDevice, DmaPort {
     this.vAddr.fill(0);
     this.vRepeat.fill(0);
     this.vFlags.fill(0);
+    this.vStarted.fill(0);
     this.vBuf.fill(0);
     this.vOut.fill(0);
     this.swLevel.fill(0);
@@ -176,6 +190,7 @@ export class Spu implements MmioDevice, DmaPort {
     this.irqHalf = 0;
     this.tAddr = 0;
     this.capIdx = 0;
+    this.fifoEnd = 0;
     this.noiseLevel = 0;
     this.noiseTimer = 0;
     this.rvBase = 0;
@@ -242,6 +257,7 @@ export class Spu implements MmioDevice, DmaPort {
           ((m >> 4) & 3 ? 0x80 : 0) |
           ((m & 0x30) === 0x20 ? 0x100 : 0) |
           ((m & 0x30) === 0x30 ? 0x200 : 0) |
+          (this.sched.now < this.fifoEnd ? 0x400 : 0) |
           (this.capIdx >= 0x100 ? 0x800 : 0)
         );
       }
@@ -325,7 +341,18 @@ export class Spu implements MmioDevice, DmaPort {
     }
   }
 
+  private fifoPush(): void {
+    const now = this.sched.now;
+    this.fifoEnd = (this.fifoEnd > now ? this.fifoEnd : now) + HALFWORD_CYCLES;
+  }
+
+  /** DREQ: earliest time the transfer FIFO has room for `words` more words. */
+  dmaReadyAt(words: number): number {
+    return this.fifoEnd - (FIFO_HALFWORDS - words * 2) * HALFWORD_CYCLES;
+  }
+
   private ramWrite16(v: number): void {
+    this.fifoPush();
     const h = this.tAddr;
     this.ram16[h] = v;
     if (h === this.irqHalf && this.regs[R_CNT] & 0x40) this.triggerIrq();
@@ -333,6 +360,7 @@ export class Spu implements MmioDevice, DmaPort {
   }
 
   private ramRead16(): number {
+    this.fifoPush();
     const h = this.tAddr;
     const v = this.ram16[h];
     if (h === this.irqHalf && this.regs[R_CNT] & 0x40) this.triggerIrq();
@@ -355,6 +383,7 @@ export class Spu implements MmioDevice, DmaPort {
 
   private keyOn(v: number): void {
     this.vPhase[v] = ATTACK;
+    this.vStarted[v] = 1;
     this.vLevel[v] = 0;
     this.vAdsrCtr[v] = 0;
     this.vCounter[v] = 0;
@@ -630,23 +659,26 @@ export class Spu implements MmioDevice, DmaPort {
     for (let v = 0; v < NVOICES; v++) {
       const bit = 1 << v;
       let out = 0;
-      if (this.vPhase[v] !== OFF) {
-        let sample: number;
-        if (non & bit) {
-          sample = noiseSample;
-        } else {
-          const c = this.vCounter[v];
-          const gi = (c >> 4) & 0xff;
-          const b = v * 32 + (c >> 12);
-          sample =
-            ((GAUSS[0xff - gi] * buf[b]) >> 15) +
-            ((GAUSS[0x1ff - gi] * buf[b + 1]) >> 15) +
-            ((GAUSS[0x100 + gi] * buf[b + 2]) >> 15) +
-            ((GAUSS[gi] * buf[b + 3]) >> 15);
-          sample = clamp16(sample);
+      if (this.vStarted[v] !== 0) {
+        // The ADPCM stream (address, ENDX, IRQ) advances even while the envelope is Off.
+        if (this.vPhase[v] !== OFF) {
+          let sample: number;
+          if (non & bit) {
+            sample = noiseSample;
+          } else {
+            const c = this.vCounter[v];
+            const gi = (c >> 4) & 0xff;
+            const b = v * 32 + (c >> 12);
+            sample =
+              ((GAUSS[0xff - gi] * buf[b]) >> 15) +
+              ((GAUSS[0x1ff - gi] * buf[b + 1]) >> 15) +
+              ((GAUSS[0x100 + gi] * buf[b + 2]) >> 15) +
+              ((GAUSS[gi] * buf[b + 3]) >> 15);
+            sample = clamp16(sample);
+          }
+          out = (sample * this.vLevel[v]) >> 15;
+          this.tickAdsr(v);
         }
-        out = (sample * this.vLevel[v]) >> 15;
-        this.tickAdsr(v);
 
         let step = regs[v * 8 + 2];
         if (pmon & bit && v > 0) {
@@ -681,9 +713,13 @@ export class Spu implements MmioDevice, DmaPort {
     const cdRawL = cdb[0];
     const cdRawR = cdb[1];
     const regsS = this.regsS;
+    let cdL = 0;
+    let cdR = 0;
     if (cnt & 1) {
       const cl = (cdRawL * regsS[R_CDVOL]) >> 15;
       const cr = (cdRawR * regsS[R_CDVOL + 1]) >> 15;
+      cdL = cl;
+      cdR = cr;
       mixL += cl;
       mixR += cr;
       if (cnt & 4) {
@@ -755,8 +791,9 @@ export class Spu implements MmioDevice, DmaPort {
     l = (clamp16(l) * sw[48]) >> 15;
     r = (clamp16(r) * sw[49]) >> 15;
     if ((cnt & 0xc000) !== 0xc000) {
-      l = 0;
-      r = 0;
+      // SPU disabled / muted: voices and reverb are silent, CD audio is not affected (psx-spx).
+      l = (clamp16(cdL) * sw[48]) >> 15;
+      r = (clamp16(cdR) * sw[49]) >> 15;
     }
     this.audio.push(clamp16(l), clamp16(r));
   }

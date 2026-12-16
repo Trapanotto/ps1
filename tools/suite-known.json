@@ -1,0 +1,6 @@
+{
+  "timer-dump/timer-dump": "needs a console modified with TCLK0 wired to SIO RTS",
+  "gpu/transparency/transparency": "reference VRAM appears to come from an older build of the test (area outside the test image differs)",
+  "mdec/movie/movie-15bit": "reference is one frame of a running movie; not comparable pixel-exactly",
+  "mdec/movie/movie-24bit": "reference is one frame of a running movie; not comparable pixel-exactly"
+}

@@ -65,17 +65,20 @@ export enum DmaChannel {
 }
 
 /**
- * Implemented by Timers, called by the GPU at the exact cycle the video
- * signal changes, so root counters can use hblank/vblank as clock source and
- * sync gate, and the dot clock as timer 0 source.
+ * Implemented by Timers, called by the GPU when the video signal changes, so
+ * root counters can use hblank/vblank as clock source and sync gate, and the
+ * dot clock as timer 0 source. `time` is the exact (possibly fractional) CPU
+ * cycle of the edge, at most sched.now (default: sched.now).
  */
 export interface VideoTimingSink {
   /** Horizontal blank entered (true) / left (false). */
-  hblank(active: boolean): void;
+  hblank(active: boolean, time?: number): void;
   /** Vertical blank entered (true) / left (false). */
-  vblank(active: boolean): void;
+  vblank(active: boolean, time?: number): void;
   /** Dot clock = video clock / divider (10, 8, 5, 4 or 7). Called on mode change. */
-  setDotClockDivider(divider: number): void;
+  setDotClockDivider(divider: number, time?: number): void;
+  /** The GPU registers a function that delivers all edges due up to sched.now. */
+  bindVideoSync?(sync: () => void): void;
 }
 
 /** Receives finished 44.1 kHz stereo samples (signed 16-bit range) from the SPU. */

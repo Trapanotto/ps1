@@ -169,6 +169,8 @@ export class Gpu implements MmioDevice, DmaPort {
   private vy1 = 0;
   private vy2 = 0;
   private dotDiv = 10;
+  /** GPUSTAT bit 31 reads 0 before this time (GP1(00h) clears it until the next scanline). */
+  private lineLsbFrom = 0;
 
   constructor(
     private readonly sched: Scheduler,
@@ -176,6 +178,8 @@ export class Gpu implements MmioDevice, DmaPort {
     private readonly timers: VideoTimingSink,
   ) {
     this.evId = sched.register('gpu-video', () => this.advance());
+    // Timer accesses first catch up with the video edges due by then.
+    if (timers.bindVideoSync) timers.bindVideoSync(() => this.advance());
     this.buildLenTable();
     this.reset();
   }
@@ -261,6 +265,7 @@ export class Gpu implements MmioDevice, DmaPort {
   // =====================================================================
 
   read(addr: number, size: number): number {
+    if ((addr & 4) !== 0) this.advance(); // GPUSTAT bits 13/31 follow the raster
     const v = (addr & 4) === 0 ? this.gpuRead() : this.gpuStat();
     if (size === 4) return v >>> 0;
     const sh = (addr & 3) * 8;
@@ -365,7 +370,7 @@ export class Gpu implements MmioDevice, DmaPort {
     if (!this.vbl) {
       if (il480) {
         if (this.field === 1) s |= 0x80000000;
-      } else {
+      } else if (this.sched.now >= this.lineLsbFrom) {
         const line = Math.floor(this.currentPos() / this.cpl);
         if (line & 1) s |= 0x80000000;
       }
@@ -387,6 +392,7 @@ export class Gpu implements MmioDevice, DmaPort {
         this.applyMode();
         this.updateRanges();
         this.resync();
+        this.clearLineLsb();
         break;
       case 0x01:
         this.mode = MODE_CMD;
@@ -518,8 +524,8 @@ export class Gpu implements MmioDevice, DmaPort {
     return p < 0 ? 0 : p >= this.frameLen ? this.frameLen - 1 : p;
   }
 
-  /** Recompute hblank/vblank state at pos, firing transitions. */
-  private updateStates(p: number): void {
+  /** Recompute hblank/vblank state at pos (CPU time t), firing transitions. */
+  private updateStates(p: number, t: number): void {
     const cpl = this.cpl;
     const line = Math.floor(p / cpl);
     const r = p - line * cpl;
@@ -527,11 +533,11 @@ export class Gpu implements MmioDevice, DmaPort {
     const v = line < this.vy1 || line >= this.vy2;
     if (h !== this.hbl) {
       this.hbl = h;
-      this.timers.hblank(h);
+      this.timers.hblank(h, t);
     }
     if (v !== this.vbl) {
       this.vbl = v;
-      this.timers.vblank(v);
+      this.timers.vblank(v, t);
       if (v) {
         this.irq.raise(Irq.VBLANK);
         if (this.onVblank) this.onVblank();
@@ -562,13 +568,17 @@ export class Gpu implements MmioDevice, DmaPort {
     return best;
   }
 
-  /** Process all video events that are due and schedule the next one. */
+  /**
+   * Process all video events that are due and schedule the next one. Each
+   * transition reaches the timers with its exact time (the event itself is
+   * dispatched after the instruction that crossed it).
+   */
   private advance(): void {
     const now = this.sched.now;
     for (;;) {
       const t = this.eventTime(this.nextPos);
       if (t > now) {
-        this.sched.scheduleAt(this.evId, t);
+        if (this.sched.timeOf(this.evId) !== t) this.sched.scheduleAt(this.evId, t);
         return;
       }
       let p = this.nextPos;
@@ -577,16 +587,26 @@ export class Gpu implements MmioDevice, DmaPort {
         p -= this.frameLen;
         this.field ^= 1;
       }
-      this.updateStates(p);
+      this.updateStates(p, t);
       this.nextPos = this.computeNext(p);
     }
+  }
+
+  /**
+   * GP1(00h) makes GPUSTAT exactly 14802000h (psx-spx; ps1-tests
+   * io-access-bitwidth reads it right after the reset): the odd-line bit is
+   * clear until the next scanline starts.
+   */
+  private clearLineLsb(): void {
+    const p = this.currentPos();
+    this.lineLsbFrom = Math.ceil(this.eventTime((Math.floor(p / this.cpl) + 1) * this.cpl));
   }
 
   /** Re-derive state and the next event after a timing register change. */
   private resync(): void {
     this.advance();
     const p = this.currentPos();
-    this.updateStates(p);
+    this.updateStates(p, this.sched.now);
     this.nextPos = this.computeNext(p);
     this.sched.scheduleAt(this.evId, this.eventTime(this.nextPos));
   }

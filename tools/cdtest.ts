@@ -2,19 +2,17 @@
  * Runs a ps1-tests CD-ROM test EXE with a disc inserted (the references were captured with one).
  * Default disc: a synthetic single-track mode 2 data disc whose lead-out is at 70:25:16 (as on the capture
  * disc, see getloc/psx.log); --disc gt uses the Gran Turismo image. The lid is opened / closed on request
- * of the disc-swap test ("*** Open the shell now ***" / "*** Close the shell now ***").
+ * of the disc-swap test (see cd-common.ts).
  *
  *   npx vite-node tools/cdtest.ts -- <test> [--disc synth|gt|none] [--frames N] [--cd] [--verbose]
  * e.g. npx vite-node tools/cdtest.ts -- cdrom/getloc --cd
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { Psx } from '../src/core/psx';
 import { parseExe } from '../src/core/exe';
-import { loadDisc } from '../src/core/disc';
-import type { Disc } from '../src/core/types';
+import { ROOT, attachDisc, runExe } from './cd-common';
 
-const ROOT = join(import.meta.dirname, '..');
 const TESTS = join(ROOT, 'roms', 'ps1-tests');
 const OUT = join(ROOT, 'out', 'suite');
 const args = process.argv.slice(2).filter((a) => a !== '--');
@@ -31,37 +29,6 @@ for (let i = 0; i < args.length; i++) {
   else names.push(args[i]);
 }
 
-function gtDisc() {
-  const cue = join(ROOT, 'Gran Turismo (USA) (v1.1).cue');
-  const list = [{ name: basename(cue), data: new Uint8Array(readFileSync(cue)) }];
-  const m = /FILE\s+"([^"]+)"/i.exec(readFileSync(cue, 'utf8'));
-  if (m) list.push({ name: m[1], data: new Uint8Array(readFileSync(join(dirname(cue), m[1]))) });
-  return loadDisc(list);
-}
-
-/** Single data track, 2048-byte mode 2 form 1 sectors with valid headers, lead-out at 70:25:16 absolute. */
-function synthDisc(): Disc {
-  const bcd = (v: number) => (((v / 10) | 0) << 4) | v % 10;
-  const leadOutLba = (70 * 60 + 25) * 75 + 16 - 150;
-  return {
-    tracks: [{ number: 1, isAudio: false, startLba: 0, length: leadOutLba }],
-    leadOutLba,
-    readSector(lba, out) {
-      out.fill(0);
-      if (lba < 0 || lba >= leadOutLba) return false;
-      out.fill(0xff, 1, 11);
-      const a = lba + 150;
-      out[12] = bcd((a / 4500) | 0);
-      out[13] = bcd(((a / 75) | 0) % 60);
-      out[14] = bcd(a % 75);
-      out[15] = 2;
-      out[18] = out[22] = 0x08;
-      for (let i = 0; i < 0x800; i++) out[24 + i] = (lba + i) & 0xff;
-      return true;
-    },
-  };
-}
-
 function norm(s: string): string[] {
   return s.replace(/\r/g, '').split('\n').map((l) => l.trimEnd()).filter((l) => l.length > 0);
 }
@@ -71,15 +38,7 @@ for (const name of names) {
   const exePath = join(TESTS, name, name.split('/').pop() + '.exe');
   const bios = new Uint8Array(readFileSync(join(ROOT, 'SCPH1001.BIN')));
   const psx = new Psx(bios, { push() {} });
-  if (discKind !== 'none') {
-    psx.insertDisc(discKind === 'gt' ? gtDisc() : synthDisc());
-    psx.reset();
-  }
-  let lidAction: { frame: number; open: boolean } | null = null;
-  const exe = parseExe(new Uint8Array(readFileSync(exePath)));
-  let log = '';
-  let lastOut = -1;
-  let frame = 0;
+  attachDisc(psx, discKind);
 
   let started = false;
   if (trace) {
@@ -109,42 +68,18 @@ for (const name of names) {
       origDeliver(type, bytes);
     };
   }
-  psx.cpu.hookPc = 0x80030000;
-  psx.cpu.onHook = () => {
-    started = true;
-    const dst = exe.loadAddr & 0x1fffff;
-    psx.ram.set(exe.data.subarray(0, Math.min(exe.data.length, psx.ram.length - dst)), dst);
-    psx.cpu.gpr[28] = exe.gp;
-    if (exe.sp !== 0) psx.cpu.gpr[29] = psx.cpu.gpr[30] = exe.sp;
-    psx.cpu.setPc(exe.pc);
-    psx.cpu.hookPc = 0xb0;
-    let line = '';
-    psx.cpu.onHook = () => {
-      if ((psx.cpu.gpr[9] & 0xff) === 0x3d) {
-        const c = String.fromCharCode(psx.cpu.gpr[4] & 0xff);
-        log += c;
-        lastOut = frame;
-        if (c === '\n') {
-          if (line.includes('Open the shell now')) lidAction = { frame: frame + 20, open: true };
-          else if (line.includes('Close the shell now')) lidAction = { frame: frame + 40, open: false };
-        }
-        if (c === '\n') {
-          if (trace) console.log(`[tty] c${psx.sched.now} ${line}`);
-          line = '';
-        } else if (c !== '\r') line += c;
-      }
-    };
-  };
-  for (frame = 0; frame < maxFrames; frame++) {
-    psx.runFrame();
-    const act = lidAction as { frame: number; open: boolean } | null;
-    if (act && frame >= act.frame) {
-      if (act.open) psx.cdrom.openLid();
-      else psx.cdrom.closeLid();
-      lidAction = null;
-    }
-    if (lastOut >= 0 && frame - lastOut > 180) break;
-  }
+
+  const exe = parseExe(new Uint8Array(readFileSync(exePath)));
+  const run = runExe(psx, exe, {
+    maxFrames,
+    onStart: () => {
+      started = true;
+    },
+    onLine: trace ? (line) => console.log(`[tty] c${psx.sched.now} ${line}`) : undefined,
+  });
+  const log = run.log;
+  const frame = run.frames;
+
   mkdirSync(OUT, { recursive: true });
   const outBase = join(OUT, 'cdtest_' + name.replace(/\//g, '_'));
   writeFileSync(outBase + '.log', log);

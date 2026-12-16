@@ -139,7 +139,7 @@ export class Sio0 implements MmioDevice {
   private writeReg16(off: number, v: number): void {
     switch (off) {
       case 8:
-        this.mode = v & 0x1ff;
+        this.mode = v & 0x13f; // bits 6-7 and 9-15 read as 0 (io-access-bitwidth log)
         break;
       case 10:
         this.writeCtrl(v);

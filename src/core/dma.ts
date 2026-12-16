@@ -450,6 +450,15 @@ export class Dma implements MmioDevice {
         return;
       }
     }
+    if (ch === 4 && sync === 1 && port !== null && port.dmaReadyAt !== undefined && this.remain[ch] === this.blockSize[ch]) {
+      // SPU DREQ: the next block starts once the SPU's transfer FIFO has room for it.
+      const t = port.dmaReadyAt(this.blockSize[ch] > 16 ? 16 : this.blockSize[ch]);
+      if (t > this.sched.now) {
+        this.credit = 0;
+        this.wake[ch] = t;
+        return;
+      }
+    }
     const a = this.addr[ch];
     const idx = (a & mask) >>> 2;
     if (c & 1) {

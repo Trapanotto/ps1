@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Scheduler } from '../src/core/scheduler';
 import { Interrupts } from '../src/core/irq';
-import { Timers } from '../src/core/timers';
+import { READ_FREEZE, Timers } from '../src/core/timers';
 
 const BASE = 0x1f801100;
 const CNT = (i: number): number => BASE + i * 0x10;
@@ -45,8 +45,9 @@ describe('Timers', () => {
     timers.write(TGT(2), 2, 10);
     timers.write(MODE(2), 2, 0x08);
     const ticks = new Array<number>(12).fill(0);
+    // Sampled like the test's 19-cycle read loop (each read hides 2 ticks: stride 17).
     for (let t = 1; t <= 1200; t++) {
-      runTo(t);
+      runTo(t * 19);
       ticks[timers.read(CNT(2), 2)]++;
     }
     expect(ticks[0]).toBe(200);
@@ -72,9 +73,10 @@ describe('Timers', () => {
     // Slow sources: the reset happens between ticks, period = target ticks.
     expect(hits[2]).toEqual([80, 160]);
     expect(timers.read(CNT(2), 2)).toBe(Math.floor(200 / 8) - 20);
-    runTo(240);
+    // The read froze the clock and its /8 prescaler for 2 cycles: tick 30 at 242.
+    runTo(242);
     expect(timers.read(CNT(2), 2)).toBe(10); // target visible for one cycle
-    runTo(241);
+    runTo(243);
     expect(timers.read(CNT(2), 2)).toBe(0);
   });
 
@@ -91,7 +93,7 @@ describe('Timers', () => {
     timers.write(MODE(1), 2, 0);
     expect(timers.read(CNT(1), 2)).toBe(0);
     runTo(70);
-    expect(timers.read(CNT(1), 2)).toBe(10);
+    expect(timers.read(CNT(1), 2)).toBe(10 - READ_FREEZE); // the read at 60 hid 2 ticks
   });
 
   it('one-shot pulse fires once', () => {
@@ -112,7 +114,8 @@ describe('Timers', () => {
     runTo(25);
     expect(timers.read(MODE(0), 2) & 0x400).toBe(0x400);
     runTo(40);
-    expect(hits[0]).toEqual([10, 34]);
+    // Period 12 (target + 2); the reads at 15 and 25 each delay the clock by 2.
+    expect(hits[0]).toEqual([10, 34 + 2 * READ_FREEZE]);
   });
 
   it('one-shot toggle mode flips bit 10 once (timer-dump 0x0998 -> 0x0198)', () => {
@@ -124,7 +127,7 @@ describe('Timers', () => {
     expect(timers.read(MODE(0), 2) & 0xc00).toBe(0x800);
     runTo(100);
     expect(timers.read(MODE(0), 2) & 0xc00).toBe(0x800);
-    expect(hits[0]).toEqual([10]);
+    expect(hits[0]).toEqual([10 + READ_FREEZE]); // the mode read at 0 froze the clock
   });
 
   it('timer 1 counts hblanks', () => {
@@ -165,7 +168,7 @@ describe('Timers', () => {
     expect(timers.read(CNT(0), 2)).toBe(0);
     timers.hblank(true);
     runTo(150);
-    expect(timers.read(CNT(0), 2)).toBe(50);
+    expect(timers.read(CNT(0), 2)).toBe(50 - READ_FREEZE); // the read at 100 froze the clock
     timers.hblank(false);
     runTo(200);
     expect(timers.read(CNT(0), 2)).toBe(0);
@@ -190,7 +193,7 @@ describe('Timers', () => {
     runTo(130);
     timers.vblank(false);
     runTo(150);
-    expect(timers.read(CNT(1), 2)).toBe(50);
+    expect(timers.read(CNT(1), 2)).toBe(50 - READ_FREEZE); // the read at 100 froze the clock
   });
 
   it('dot clock = CPU*11/7/divider, IRQ at the exact cycle', () => {
@@ -198,14 +201,13 @@ describe('Timers', () => {
     timers.setDotClockDivider(10);
     timers.write(TGT(0), 2, 110);
     timers.write(MODE(0), 2, 0x100 | 0x08 | 0x10 | 0x40);
-    runTo(699);
-    expect(timers.read(CNT(0), 2)).toBe(Math.floor((699 * 11) / 70));
     runTo(1000);
     // tick 110 at ceil(110*70/11) = 700
     expect(hits[0][0]).toBe(700);
     // second hit at tick 220 -> ceil(220*70/11) = 1400
     runTo(1500);
     expect(hits[0]).toEqual([700, 1400]);
+    expect(timers.read(CNT(0), 2)).toBe(Math.floor((1500 * 11) / 70) - 220);
   });
 
   it('dot clock restarts every scanline: floor(3413/8) = 426 dots per line', () => {
@@ -223,6 +225,27 @@ describe('Timers', () => {
     }
     const v = timers.read(CNT(0), 2) + (timers.read(MODE(0), 2) & 0x1000 ? 0x10000 : 0);
     expect(v).toBe(263 * 426);
+  });
+
+  it('a register read hides 2 ticks of that timer only (ps1-tests timers: 1011 for 1010 instr + 3-cycle read)', () => {
+    const { timers, runTo } = setup();
+    timers.write(MODE(2), 2, 0);
+    timers.write(MODE(0), 2, 0);
+    runTo(100);
+    expect(timers.read(CNT(2), 2)).toBe(100);
+    runTo(1113);
+    expect(timers.read(CNT(2), 2)).toBe(1111);
+    expect(timers.read(CNT(0), 2)).toBe(1113);
+  });
+
+  it('video edges take effect at their exact time, also when delivered late', () => {
+    const { timers, runTo } = setup();
+    timers.write(MODE(0), 2, 0x1); // pause during hblank
+    runTo(1000);
+    timers.hblank(true, 900.5);
+    timers.hblank(false, 950.25);
+    // counts 0..900, paused for ticks 901..950, counts 951..1000
+    expect(timers.read(CNT(0), 2)).toBe(1000 - 50);
   });
 
   it('long idle stretches without IRQ stay exact', () => {

@@ -169,6 +169,39 @@ describe('GPU timing', () => {
     expect(sink.div).toBe(10);
   });
 
+  it('hblank edges reach the timers with their exact time even when dispatched late', () => {
+    const sched = new Scheduler();
+    const irq = new Interrupts();
+    const edges: [boolean, number][] = [];
+    const sink: VideoTimingSink = {
+      hblank: (a, t) => edges.push([a, t ?? NaN]),
+      vblank: () => {},
+      setDotClockDivider: () => {},
+    };
+    new Gpu(sched, irq, sink);
+    edges.length = 0;
+    while (sched.now < 30000) {
+      sched.now += 37; // a long instruction: dispatch comes up to 36 cycles late
+      if (sched.now >= sched.next) sched.dispatch();
+    }
+    const starts = edges.filter((e) => e[0]).map((e) => e[1]);
+    const line = (3413 * 7) / 11;
+    expect(starts.length).toBeGreaterThan(10);
+    for (let i = 1; i < starts.length; i++) expect(starts[i] - starts[i - 1]).toBeCloseTo(line, 6);
+    for (const [, t] of edges) expect(t).toBeLessThanOrEqual(sched.now);
+  });
+
+  it('GP1(00h) makes GPUSTAT 14802000h: the odd-line bit is clear until the next scanline', () => {
+    const { gpu, sched } = make();
+    const line = (3413 * 7) / 11;
+    sched.now = Math.ceil(line * 21 + 100); // inside odd line 21
+    expect(gpu.read(GP1, 4) >>> 31).toBe(1);
+    gpu.write(GP1, 4, 0);
+    expect(gpu.read(GP1, 4) >>> 0).toBe(0x14802000);
+    sched.now = Math.ceil(line * 23 + 100);
+    expect(gpu.read(GP1, 4) >>> 31).toBe(1);
+  });
+
   it('dot clock divider follows display mode', () => {
     const { gpu, sink } = make();
     gpu.write(GP1, 4, 0x08000001);

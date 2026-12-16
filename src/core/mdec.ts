@@ -1,18 +1,40 @@
 /**
- * MDEC: macroblock decoder (RLE + dequant + IDCT + YUV->RGB).
+ * MDEC: macroblock decoder (RLE + dequantisation + IDCT + YUV->RGB).
  *
- * Decoding is instantaneous: decoded words are available in the output FIFO as
- * soon as the input halfwords of a block have been received. Behaviour pinned
- * down with the ps1-tests mdec programs (real console references):
- *  - a block ends when its 64th coefficient (k = 63) has been received or an
- *    EOB (0xFE00) arrives; 0xFE00 halfwords between blocks are skipped;
- *  - 15-bit output is block ordered (Y1..Y4 as consecutive 8x8 blocks, 32 words
- *    each), available as soon as each Y block is decoded; 24-bit output is a
- *    raster 16x16 macroblock (192 words) available after the last Y block;
- *  - 4-bit mono output rounds ((v + 8) >> 4, saturating).
- * The IDCT is a two pass fixed point matrix multiply fitted against real
- * hardware output (bit exact for most, not all, pixels: the exact hardware
- * rounding is not known).
+ * Arithmetic (pinned down against the ps1-tests mdec/frame 15/24-bit VRAM dumps and the
+ * mdec/4bit, mdec/8bit hex dumps from a real console):
+ *  - dequantisation keeps 4 fractional bits: DC = c*q[0] << 4, AC = ((c*q[k]*qscale) >> 3) << 4,
+ *    then -8 for positive / +8 for negative non-zero values (half a unit towards zero),
+ *    saturated to -0x4000..0x3fff; qscale 0 stores c*2 << 4 without zig-zag;
+ *  - the IDCT uses the upper 13 bits of the scale table (scale >> 3); the first pass runs over the
+ *    columns and truncates (>> 14), the second pass over the rows rounds (+0x8000 >> 16); the
+ *    result is taken as 9-bit signed and saturated to -128..127.
+ *    This model is close but NOT bit-exact (about 1 in 7 luma samples of a natural image is off
+ *    by one): the hardware rounding inside the IDCT is still unknown.
+ *  - colour: R = Y + ((359*Cr + 0x80) >> 8), G = Y + ((-88*Cb & ~0x1f) + (-183*Cr & ~7) + 0x80) >> 8,
+ *    B = Y + ((454*Cb + 0x80) >> 8), saturated to -128..127 (+128 when unsigned). 15-bit output
+ *    rounds once from the unrounded sum: (Y*256 + term + 0x8000 + 0x400) >> 11, saturated to 31.
+ *  - 4-bit mono output: (unsigned8 + 8) >> 4 saturated to 15.
+ *
+ * Data flow (pinned down against ps1-tests mdec/step-by-step-log, which feeds the MDEC by CPU
+ * writes and dumps the status register after every word):
+ *  - input words only become visible to the decoder in groups of 32 (the DMA0 block size,
+ *    counted from the first parameter word) or when the last parameter word has arrived;
+ *  - the run-length stage decodes one block at a time into a coefficient buffer; a finished
+ *    block moves through the IDCT into a single block buffer. When the block buffer is still
+ *    occupied the run-length stage stalls: that is the "data-in FIFO full" flag (bit 30);
+ *  - Cr/Cb leave the block buffer into the chroma store once the previous macroblock's last
+ *    luma block has been completely written to the output FIFO;
+ *  - a luma block leaves the block buffer into the output stage once the output stage is empty;
+ *    it frees the block buffer when 8 words of it are left to output;
+ *  - the output stage writes into the data-out FIFO, which holds 41 words when read by the CPU;
+ *  - 15-bit colour output is produced block by block (Y1..Y4, 32 words each, 8x8 pixels).
+ *    CPU reads see exactly that order. DMA1 reorders a macroblock into 16x16 raster order
+ *    (on hardware by address; here by serving the raster word), and the decoder then runs
+ *    without the 41-word limit since the DMA drains the FIFO at once;
+ *  - 24-bit colour output is a 16x16 raster macroblock (192 words) after Y4, for CPU and DMA;
+ *  - current block (bits 18-16) is the block in the block buffer, else the block the
+ *    run-length stage is working on (always 4 for mono).
  */
 import type { Scheduler } from './scheduler';
 import type { DmaPort, MmioDevice } from './types';
@@ -29,11 +51,33 @@ const ST_QTABLE = 2;
 const ST_SCALE = 3;
 const ST_IGNORE = 4;
 
-/** Cycles after a CPU read that empties the output FIFO during which the empty flag still reads 0. */
-const EMPTY_LAG = 2000;
+/** Words the data-out FIFO (plus its output latch) holds when drained by the CPU. */
+const OUT_CAP = 41;
+/** The block buffer is freed when this many words of the block being output are left. */
+const BUF_RELEASE = 8;
+/**
+ * CPU cycles after a CPU read that empties the data-out FIFO during which the empty flag still
+ * reads 0. Bracketed by hardware: mdec/frame (PIO) polls for "not empty" ~1820 cycles after
+ * reading the final word (after copying a block) and must see it clear; mdec/step-by-step-log
+ * reads the status ~42000 cycles after a read and sees it set. The value inside is a guess.
+ */
+const EMPTY_LAG = 8192;
+/** Input words become visible to the decoder in groups of this size. */
+const IN_GROUP = 32;
+
+/** Block indices of the run-length stage (colour order); mono uses B_Y1 for every block. */
+const B_CR = 0;
+const B_CB = 1;
+const B_Y1 = 2;
+const B_Y4 = 5;
 
 function signed10(v: number): number {
   return ((v & 0x3ff) << 22) >> 22;
+}
+
+function sat8(v: number): number {
+  v = (v << 23) >> 23; // 9-bit signed
+  return v < -128 ? -128 : v > 127 ? 127 : v;
 }
 
 export class Mdec implements MmioDevice, DmaPort {
@@ -42,11 +86,10 @@ export class Mdec implements MmioDevice, DmaPort {
   readonly qtC = new Uint8Array(64);
   /** IDCT scale table (64 signed halfwords). */
   readonly scale = new Int16Array(64);
-  /** Pre-shifted copies of the scale table for the two IDCT passes. */
-  private readonly sc1 = new Int32Array(64);
-  private readonly sc2 = new Int32Array(64);
+  /** Upper 13 bits of the scale table, as used by the IDCT. */
+  private readonly mat = new Int32Array(64);
 
-  // status
+  // control / status
   private depth = 0; // 0=4bit 1=8bit 2=24bit 3=15bit
   private signed = false;
   private bit15 = false;
@@ -55,28 +98,54 @@ export class Mdec implements MmioDevice, DmaPort {
 
   // command state
   private state = ST_IDLE;
-  private remaining = 0; // words
-  private qtColor = false;
+  private remaining = 0; // parameter words still expected
   private tblPos = 0; // bytes (qtable) or halfwords (scale) received
+  private written = 0; // parameter words received by the current decode command
+  /** Status bits 15-0 (parameter words remaining minus 1): 0 after reset, 0xffff once a command is done. */
+  private lowField = 0;
 
-  // block decoder state
-  private inBlock = false;
-  private blockIdx = 0; // 0=Cr 1=Cb 2..5=Y1..Y4 (colour); 0 for mono
+  // input FIFO (words of the current decode command not yet consumed)
+  private inQ = new Uint32Array(1 << 10);
+  private inHead = 0;
+  private inCount = 0;
+  /** Words at the head of inQ visible to the decoder. */
+  private inAvail = 0;
+  /** Next halfword of the head word (0 = low, 1 = high). */
+  private inHalf = 0;
+
+  // run-length stage
+  private rleIdx = B_CR;
+  private rleActive = false;
+  private rleDone = false;
   private k = 0;
   private qs = 0;
   private curQt: Uint8Array = this.qtY;
   private readonly coef = new Int32Array(64);
-  private readonly tmp = new Int32Array(64);
-  private readonly yuv = new Int32Array(6 * 64);
-  private readonly stage = new Uint8Array(768);
 
-  // output FIFO (growable ring)
-  private out = new Uint32Array(1 << 14);
-  private outHead = 0;
-  private outCount = 0;
-  /** Words consumed from the FIFO (for macroblock position tracking). */
-  private rdWords = 0;
-  /** sched.now until which the empty flag still reads "not empty" after a CPU read. */
+  // block buffer (IDCT output)
+  private bufIdx = -1;
+  private bufOutputting = false;
+  private readonly buf = new Int32Array(64);
+  private readonly tmp = new Int32Array(64);
+  private readonly cr = new Int32Array(64);
+  private readonly cb = new Int32Array(64);
+  /** 24-bit: luma of the macroblock being assembled (16x16). */
+  private readonly ymb = new Int32Array(256);
+
+  // output stage
+  private readonly stage = new Uint32Array(192);
+  private stageLen = 0;
+  private stagePos = 0;
+
+  // data-out FIFO: growable ring addressed by absolute word counters
+  private out = new Uint32Array(1 << 12);
+  private pushed = 0;
+  private readCnt = 0;
+  /** Absolute index of the first word of the macroblock being read (DMA raster remap). */
+  private mbStart = 0;
+  /** DMA1 is draining the FIFO: no 41-word limit, 15-bit served in raster order. */
+  private dmaPull = false;
+  /** sched.now until which the empty flag still reads 0 after a CPU read emptied the FIFO. */
   private emptyLagUntil = 0;
 
   constructor(private readonly sched: Scheduler | null = null) {
@@ -90,8 +159,7 @@ export class Mdec implements MmioDevice, DmaPort {
     this.qtY.fill(0);
     this.qtC.fill(0);
     this.scale.fill(0);
-    this.sc1.fill(0);
-    this.sc2.fill(0);
+    this.mat.fill(0);
     this.emptyLagUntil = 0;
   }
 
@@ -101,11 +169,23 @@ export class Mdec implements MmioDevice, DmaPort {
     this.bit15 = false;
     this.state = ST_IDLE;
     this.remaining = 0;
-    this.inBlock = false;
-    this.blockIdx = 0;
-    this.outHead = 0;
-    this.outCount = 0;
-    this.rdWords = 0;
+    this.written = 0;
+    this.lowField = 0;
+    this.inHead = 0;
+    this.inCount = 0;
+    this.inAvail = 0;
+    this.inHalf = 0;
+    this.rleIdx = B_CR;
+    this.rleActive = false;
+    this.rleDone = false;
+    this.bufIdx = -1;
+    this.bufOutputting = false;
+    this.stageLen = 0;
+    this.stagePos = 0;
+    this.pushed = 0;
+    this.readCnt = 0;
+    this.mbStart = 0;
+    this.dmaPull = false;
   }
 
   // ------------------------------------------------------------ MMIO
@@ -129,59 +209,123 @@ export class Mdec implements MmioDevice, DmaPort {
     this.enableOut = (v & 0x20000000) !== 0;
   }
 
+  private get mono(): boolean {
+    return this.depth < 2;
+  }
+
+  private outCount(): number {
+    return this.pushed - this.readCnt;
+  }
+
+  /** The run-length stage holds a finished block it cannot hand on. */
+  private stalled(): boolean {
+    return this.rleDone;
+  }
+
+  /** More output can still appear without new input words. */
+  private pipelineBusy(): boolean {
+    return this.rleActive || this.rleDone || this.bufIdx >= 0 || this.stagePos < this.stageLen;
+  }
+
   status(): number {
-    let s = this.state !== ST_IDLE && this.remaining > 0 ? (this.remaining - 1) & 0xffff : 0xffff;
-    const b = this.blockIdx < 2 ? 4 + this.blockIdx : this.blockIdx - 2;
-    s |= b << 16;
+    const active = this.state !== ST_IDLE;
+    let s = this.lowField;
+    let blk = 4;
+    if (!this.mono) {
+      const b = this.bufIdx >= 0 ? this.bufIdx : this.rleIdx;
+      blk = b === B_CR ? 4 : b === B_CB ? 5 : b - B_Y1;
+    }
+    s |= blk << 16;
     if (this.bit15) s |= 1 << 23;
     if (this.signed) s |= 1 << 24;
     s |= this.depth << 25;
-    // Data-out request: the real FIFO drops the request a few words before it runs dry.
-    const cnt = this.outCount;
-    if (this.enableOut && (this.state === ST_DECODE ? cnt >= 26 : cnt > 1)) s |= 1 << 27;
-    if (this.enableIn && this.state !== ST_IDLE) s |= 1 << 28;
-    if (this.state !== ST_IDLE || cnt > 0) s |= 1 << 29;
+    const cnt = this.outCount();
+    // Data-out request: while more input is expected it drops with 25 words still in the FIFO.
+    if (this.enableOut && (this.state === ST_DECODE ? cnt > 25 : cnt > 1)) s |= 1 << 27;
+    const full = this.stalled();
+    if (this.enableIn && active && !full) s |= 1 << 28;
+    if (active || cnt > 0 || this.pipelineBusy()) s |= 1 << 29;
+    if (full) s |= 1 << 30;
     if (cnt === 0 && !(this.sched !== null && this.sched.now < this.emptyLagUntil)) s |= 1 << 31;
     return s >>> 0;
   }
 
   /** DREQ for DMA channel 0 (MDEC in): the controller can accept words. */
   dmaInRequest(): boolean {
-    return this.enableIn;
+    return this.enableIn && !this.stalled();
   }
 
-  /** DREQ for DMA channel 1 (MDEC out): decoded words are available. */
+  /** DREQ for DMA channel 1 (MDEC out): the next 32-word DMA block can be served. */
   dmaOutRequest(): boolean {
-    return this.enableOut && this.outCount > 0;
+    if (!this.enableOut) return false;
+    if (!this.dmaPull) {
+      this.dmaPull = true;
+      this.advance();
+    }
+    const avail = this.outCount();
+    if (avail <= 0) return false;
+    if (this.depth === 3) {
+      // Raster order: every word of the next DMA block must already be decoded.
+      const rel = this.readCnt - this.mbStart;
+      let need = 0;
+      for (let j = rel; j < rel + 32; j++) {
+        const f = j < 128 ? Mdec.raster15(j) : j;
+        if (f + 1 > need) need = f + 1;
+      }
+      if (this.mbStart + need <= this.pushed) return true;
+    } else if (avail >= 32) return true;
+    return !this.pipelineBusy() && this.state !== ST_DECODE;
   }
 
-  // ------------------------------------------------------------ DMA
+  /** 15-bit macroblock: block-order index of raster word j (16x16 pixels, 8 words per row). */
+  private static raster15(j: number): number {
+    const row = j >> 3;
+    const c = j & 7;
+    return ((row >> 3) * 2 + (c >> 2)) * 32 + (row & 7) * 4 + (c & 3);
+  }
 
-  /** CPU read of the data register: the empty flag lags behind briefly. */
+  // ------------------------------------------------------------ data out
+
   private cpuDataRead(): number {
-    let v: number;
-    if (this.depth === 3 && this.outCount > 0) {
-      // Observed on hardware: CPU reads of 15-bit data see 8x8 block order (Y1..Y4 as consecutive
-      // blocks), DMA reads see the 16x16 raster. Re-map within the macroblock.
-      const q = this.rdWords & 127;
-      const blk = q >> 5;
-      const m = ((((blk >> 1) * 8 + ((q >> 2) & 7)) * 8) + (blk & 1) * 4 + (q & 3)) - q;
-      const mask = this.out.length - 1;
-      v = this.out[(this.outHead + m) & mask];
-      this.dmaRead();
-    } else v = this.dmaRead();
-    if (this.outCount === 0 && this.sched !== null) this.emptyLagUntil = this.sched.now + EMPTY_LAG;
+    this.dmaPull = false;
+    if (this.outCount() <= 0) return 0;
+    const v = this.out[this.readCnt & (this.out.length - 1)];
+    this.consumed();
+    if (this.outCount() === 0 && this.sched !== null) this.emptyLagUntil = this.sched.now + EMPTY_LAG;
     return v;
   }
 
   dmaRead(): number {
-    if (this.outCount === 0) return 0;
-    const v = this.out[this.outHead];
-    this.rdWords++;
-    this.outHead = (this.outHead + 1) & (this.out.length - 1);
-    this.outCount--;
+    if (this.outCount() <= 0) return 0;
+    let idx = this.readCnt;
+    if (this.depth === 3) {
+      const rel = this.readCnt - this.mbStart;
+      if (rel < 128) idx = this.mbStart + Mdec.raster15(rel);
+      if (idx >= this.pushed) idx = this.readCnt;
+    }
+    const v = this.out[idx & (this.out.length - 1)];
+    this.consumed();
     return v;
   }
+
+  private consumed(): void {
+    this.readCnt++;
+    const mbWords = this.depth === 3 ? 128 : this.depth === 2 ? 192 : 1;
+    if (this.readCnt - this.mbStart >= mbWords) this.mbStart = this.readCnt;
+    this.advance();
+  }
+
+  private pushWord(w: number): void {
+    if (this.pushed - this.mbStart >= this.out.length) {
+      const n = new Uint32Array(this.out.length * 2);
+      for (let i = this.mbStart; i < this.pushed; i++) n[i & (n.length - 1)] = this.out[i & (this.out.length - 1)];
+      this.out = n;
+    }
+    this.out[this.pushed & (this.out.length - 1)] = w >>> 0;
+    this.pushed++;
+  }
+
+  // ------------------------------------------------------------ data in
 
   dmaWrite(value: number): void {
     value >>>= 0;
@@ -190,32 +334,40 @@ export class Mdec implements MmioDevice, DmaPort {
         this.command(value);
         return;
       case ST_DECODE:
-        this.pushHalfword(value & 0xffff);
-        this.pushHalfword(value >>> 16);
+        this.pushInput(value);
         break;
       case ST_QTABLE:
         this.writeQt(value);
         break;
-      case ST_SCALE: {
+      case ST_SCALE:
         this.scale[this.tblPos++] = (value << 16) >> 16;
         this.scale[this.tblPos++] = value >> 16;
         break;
-      }
       default:
         break;
     }
-    if (--this.remaining <= 0) {
-      if (this.state === ST_SCALE) this.scaleChanged();
+    this.lowField = (--this.remaining - 1) & 0xffff;
+    if (this.remaining <= 0) {
+      if (this.state === ST_SCALE) for (let i = 0; i < 64; i++) this.mat[i] = this.scale[i] >> 3;
       this.state = ST_IDLE;
       this.remaining = 0;
-      this.inBlock = false;
+      this.inAvail = this.inCount; // last word received: the partial group becomes visible
+      this.advance();
     }
   }
 
-  private scaleChanged(): void {
-    for (let i = 0; i < 64; i++) {
-      this.sc1[i] = this.scale[i] >> IDCT_SCS1;
-      this.sc2[i] = this.scale[i] >> IDCT_SCS2;
+  private pushInput(w: number): void {
+    if (this.inCount === this.inQ.length) {
+      const n = new Uint32Array(this.inQ.length * 2);
+      for (let i = 0; i < this.inCount; i++) n[i] = this.inQ[(this.inHead + i) & (this.inQ.length - 1)];
+      this.inQ = n;
+      this.inHead = 0;
+    }
+    this.inQ[(this.inHead + this.inCount) & (this.inQ.length - 1)] = w;
+    this.inCount++;
+    if (++this.written % IN_GROUP === 0) {
+      this.inAvail = this.inCount;
+      this.advance();
     }
   }
 
@@ -238,13 +390,19 @@ export class Mdec implements MmioDevice, DmaPort {
         this.bit15 = (w & (1 << 25)) !== 0;
         this.state = ST_DECODE;
         this.remaining = count;
-        this.inBlock = false;
-        this.blockIdx = 0;
+        this.written = 0;
+        // Leftovers of a previous command (padding) are dropped.
+        this.inHead = 0;
+        this.inCount = 0;
+        this.inAvail = 0;
+        this.inHalf = 0;
+        if (this.rleActive) this.rleActive = false;
+        if (this.mono) this.rleIdx = B_Y1;
+        else if (this.rleIdx >= B_Y1 && !this.rleDone && this.bufIdx < 0) this.rleIdx = B_CR;
         break;
       case 2:
         this.state = ST_QTABLE;
-        this.qtColor = (w & 1) !== 0;
-        this.remaining = this.qtColor ? 32 : 16;
+        this.remaining = w & 1 ? 32 : 16;
         this.tblPos = 0;
         break;
       case 3:
@@ -264,212 +422,220 @@ export class Mdec implements MmioDevice, DmaPort {
       this.state = ST_IDLE;
       this.remaining = 0;
     }
+    this.lowField = (this.remaining - 1) & 0xffff;
   }
 
-  // ------------------------------------------------------------ block decoding
+  // ------------------------------------------------------------ pipeline
 
-  private store(val: number, idx: number): void {
-    if (val < -0x400) val = -0x400;
-    else if (val > 0x3ff) val = 0x3ff;
-    this.coef[this.qs === 0 ? idx : ZIGZAG[idx]] = val;
+  /** Moves data through the pipeline as far as the buffers allow. */
+  private advance(): void {
+    for (;;) {
+      let progress = false;
+      // Output stage -> data-out FIFO.
+      while (this.stagePos < this.stageLen && (this.dmaPull || this.outCount() < OUT_CAP)) {
+        this.pushWord(this.stage[this.stagePos++]);
+        progress = true;
+      }
+      const stageEmpty = this.stagePos >= this.stageLen;
+      // Block buffer.
+      if (this.bufIdx >= 0) {
+        if (this.bufOutputting) {
+          if (this.stageLen - this.stagePos <= BUF_RELEASE) {
+            this.bufIdx = -1;
+            this.bufOutputting = false;
+            progress = true;
+          }
+        } else if (!this.mono && this.bufIdx < B_Y1) {
+          if (stageEmpty) {
+            (this.bufIdx === B_CR ? this.cr : this.cb).set(this.buf);
+            this.bufIdx = -1;
+            progress = true;
+          }
+        } else if (stageEmpty) {
+          this.startOutput();
+          progress = true;
+        }
+      }
+      // Run-length stage -> IDCT -> block buffer.
+      if (this.rleDone && this.bufIdx < 0) {
+        this.idct();
+        this.bufIdx = this.rleIdx;
+        this.bufOutputting = false;
+        this.rleDone = false;
+        if (!this.mono) this.rleIdx = this.rleIdx === B_Y4 ? B_CR : this.rleIdx + 1;
+        progress = true;
+      }
+      if (!this.rleDone && this.inAvail > 0) {
+        this.runLength();
+        progress = true;
+      }
+      if (!progress) return;
+    }
   }
 
-  private pushHalfword(h: number): void {
-    if (!this.inBlock) {
+  /** Consumes visible input halfwords until a block is complete or the input runs dry. */
+  private runLength(): void {
+    while (this.inAvail > 0 && !this.rleDone) {
+      const w = this.inQ[this.inHead];
+      const h = this.inHalf === 0 ? w & 0xffff : w >>> 16;
+      if (this.inHalf === 0) this.inHalf = 1;
+      else {
+        this.inHalf = 0;
+        this.inHead = (this.inHead + 1) & (this.inQ.length - 1);
+        this.inCount--;
+        this.inAvail--;
+      }
+      this.rleHalfword(h);
+    }
+  }
+
+  private store(idx: number, ci: number, v: number): void {
+    let t: number;
+    if (this.qs === 0) t = ci * 32;
+    else t = v * 16 + (ci === 0 ? 0 : ci < 0 ? 8 : -8);
+    if (t < -0x4000) t = -0x4000;
+    else if (t > 0x3fff) t = 0x3fff;
+    this.coef[this.qs === 0 ? idx : ZIGZAG[idx]] = t;
+  }
+
+  private rleHalfword(h: number): void {
+    if (!this.rleActive) {
       if (h === 0xfe00) return; // padding between blocks
       this.coef.fill(0);
       this.qs = (h >> 10) & 0x3f;
-      const mono = this.depth < 2;
-      this.curQt = !mono && this.blockIdx < 2 ? this.qtC : this.qtY;
-      const val = this.qs === 0 ? signed10(h) * 2 : signed10(h) * this.curQt[0];
+      this.curQt = !this.mono && this.rleIdx < B_Y1 ? this.qtC : this.qtY;
+      const ci = signed10(h);
       this.k = 0;
-      this.store(val, 0);
-      this.inBlock = true;
+      this.store(0, ci, ci * this.curQt[0]);
+      this.rleActive = true;
       return;
     }
     this.k += ((h >> 10) & 0x3f) + 1;
-    if (this.k >= 64) {
-      this.inBlock = false;
-      this.finishBlock();
-      return;
+    if (this.k <= 63) {
+      const ci = signed10(h);
+      this.store(this.k, ci, (ci * this.curQt[this.k] * this.qs) >> 3);
     }
-    const s = signed10(h);
-    const val = this.qs === 0 ? s * 2 : (s * this.curQt[this.k] * this.qs) >> 3;
-    this.store(val, this.k);
-    if (this.k === 63) {
-      this.inBlock = false;
-      this.finishBlock();
+    if (this.k >= 63) {
+      this.rleActive = false;
+      this.rleDone = true;
     }
   }
 
-  /** Two pass fixed point IDCT of this.coef into dst[dOff..dOff+63] (signed, saturated to -128..127). */
-  private idct(dst: Int32Array, dOff: number): void {
-    const coef = this.coef;
-    const tmp = this.tmp;
-    const s1 = this.sc1;
-    const s2 = this.sc2;
-    // Pass 1 runs on the transposed coefficient matrix.
+  /** IDCT of this.coef into this.buf (signed 8-bit samples, raster order). */
+  private idct(): void {
+    const c = this.coef;
+    const t = this.tmp;
+    const m = this.mat;
+    // Pass 1: columns (vertical frequencies), truncated.
     for (let x = 0; x < 8; x++) {
       for (let y = 0; y < 8; y++) {
         let sum = 0;
-        for (let z = 0; z < 8; z++) sum += (coef[y * 8 + z] * s1[x + z * 8]) >> IDCT_P1;
-        let v = sum + IDCT_R1;
-        v = v >= 0 ? v >> IDCT_S1 : -(-v >> IDCT_S1);
-        tmp[x + y * 8] = v < -IDCT_CL ? -IDCT_CL : v > IDCT_CL - 1 ? IDCT_CL - 1 : v;
+        for (let v = 0; v < 8; v++) sum += c[v * 8 + x] * m[v * 8 + y];
+        t[y * 8 + x] = sum >> 14;
       }
     }
-    for (let x = 0; x < 8; x++) {
-      for (let y = 0; y < 8; y++) {
+    // Pass 2: rows (horizontal frequencies), rounded.
+    const o = this.buf;
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
         let sum = 0;
-        for (let z = 0; z < 8; z++) sum += (tmp[y + z * 8] * s2[x + z * 8]) >> IDCT_P2;
-        let o = ((sum + IDCT_R2) >> IDCT_S2 << 23) >> 23;
-        if (o < -128) o = -128;
-        else if (o > 127) o = 127;
-        dst[dOff + y + x * 8] = o;
+        for (let u = 0; u < 8; u++) sum += t[y * 8 + u] * m[u * 8 + x];
+        o[y * 8 + x] = sat8((sum + 0x8000) >> 16);
       }
     }
   }
 
-  private finishBlock(): void {
-    if (this.depth < 2) {
-      this.idct(this.yuv, 0);
-      this.outputMono();
-      return;
-    }
-    const bi = this.blockIdx;
-    this.idct(this.yuv, bi * 64);
-    if (bi === 5) {
-      if (this.depth === 3) this.outputColour15();
-      else this.outputColour24();
-    }
-    this.blockIdx = bi === 5 ? 0 : bi + 1;
+  // ------------------------------------------------------------ output
+
+  private conv(v: number): number {
+    return this.signed ? v & 0xff : v + 128;
   }
 
-  private conv(c: number): number {
-    return this.signed ? c & 0xff : c + 128;
-  }
-
-  private pushWord(w: number): void {
-    if (this.outCount === this.out.length) {
-      const n = new Uint32Array(this.out.length * 2);
-      for (let i = 0; i < this.outCount; i++) n[i] = this.out[(this.outHead + i) & (this.out.length - 1)];
-      this.out = n;
-      this.outHead = 0;
-    }
-    this.out[(this.outHead + this.outCount) & (this.out.length - 1)] = w >>> 0;
-    this.outCount++;
-  }
-
-  private outputMono(): void {
-    const y = this.yuv;
+  /** Converts the luma block in the block buffer into output words (output stage). */
+  private startOutput(): void {
+    const y = this.buf;
+    const st = this.stage;
+    let n = 0;
+    this.bufOutputting = true;
     if (this.depth === 1) {
       for (let i = 0; i < 64; i += 4) {
-        this.pushWord(
-          this.conv(y[i]) | (this.conv(y[i + 1]) << 8) | (this.conv(y[i + 2]) << 16) | (this.conv(y[i + 3]) << 24),
-        );
+        st[n++] = (this.conv(y[i]) | (this.conv(y[i + 1]) << 8) | (this.conv(y[i + 2]) << 16) | (this.conv(y[i + 3]) << 24)) >>> 0;
       }
-    } else {
+    } else if (this.depth === 0) {
       for (let i = 0; i < 64; i += 8) {
         let w = 0;
         for (let j = 0; j < 8; j++) {
-          let n = (this.conv(y[i + j]) + 8) >> 4;
-          if (n > 15) n = 15;
-          w |= n << (j * 4);
+          let q = this.signed ? ((y[i + j] + 8) >> 4) & 15 : (this.conv(y[i + j]) + 8) >> 4;
+          if (q > 15) q = 15;
+          w |= q << (j * 4);
         }
-        this.pushWord(w);
+        st[n++] = w >>> 0;
+      }
+    } else if (this.depth === 3) {
+      const yb = this.bufIdx - B_Y1;
+      const b15 = this.bit15 ? 0x8000 : 0;
+      for (let py = 0; py < 8; py++) {
+        for (let px = 0; px < 8; px += 2) {
+          let w = 0;
+          for (let j = 0; j < 2; j++) {
+            const ci = ((yb >> 1) * 8 + py) >> 1 << 3 | (((yb & 1) * 8 + px + j) >> 1);
+            w |= (this.rgb15(y[py * 8 + px + j], this.cr[ci], this.cb[ci]) | b15) << (j * 16);
+          }
+          st[n++] = w >>> 0;
+        }
+      }
+    } else {
+      // 24-bit: Y1..Y3 are collected, Y4 emits the whole macroblock in raster order.
+      const yb = this.bufIdx - B_Y1;
+      for (let py = 0; py < 8; py++)
+        for (let px = 0; px < 8; px++) this.ymb[((yb >> 1) * 8 + py) * 16 + (yb & 1) * 8 + px] = y[py * 8 + px];
+      if (this.bufIdx !== B_Y4) {
+        this.stageLen = 0;
+        this.stagePos = 0;
+        return;
+      }
+      let acc = 0;
+      let nb = 0;
+      for (let i = 0; i < 256; i++) {
+        const ci = ((i >> 5) << 3) | ((i & 15) >> 1);
+        const c = this.rgb24(this.ymb[i], this.cr[ci], this.cb[ci]);
+        for (let b = 0; b < 3; b++) {
+          acc |= ((c >> (b * 8)) & 0xff) << (nb * 8);
+          if (++nb === 4) {
+            st[n++] = acc >>> 0;
+            acc = 0;
+            nb = 0;
+          }
+        }
       }
     }
+    this.stageLen = n;
+    this.stagePos = 0;
   }
 
-  /** Colour conversion of one pixel; returns R | G << 8 | B << 16 (final 0..255 values). */
-  private rgb(Y: number, cr: number, cb: number): number {
-    let r = Y + ((359 * cr + 0x7f) >> 8);
-    let g = Y + ((-88 * cb - 183 * cr + 0x7f) >> 8);
-    let b = Y + ((454 * cb + 0x7f) >> 8);
-    r = r < -128 ? -128 : r > 127 ? 127 : r;
-    g = g < -128 ? -128 : g > 127 ? 127 : g;
-    b = b < -128 ? -128 : b > 127 ? 127 : b;
+  private static gTerm(cr: number, cb: number): number {
+    return ((-88 * cb) & ~0x1f) + ((-183 * cr) & ~0x07);
+  }
+
+  /** 24-bit pixel: R | G << 8 | B << 16. */
+  private rgb24(y: number, cr: number, cb: number): number {
+    const r = sat8(y + ((359 * cr + 0x80) >> 8));
+    const g = sat8(y + ((Mdec.gTerm(cr, cb) + 0x80) >> 8));
+    const b = sat8(y + ((454 * cb + 0x80) >> 8));
     return this.conv(r) | (this.conv(g) << 8) | (this.conv(b) << 16);
   }
 
-  /** 15-bit: one 8x8 luma block (0..3 = Y1..Y4) -> 32 words, block ordered. */
-  private outputBlock15(yb: number): void {
-    const yuv = this.yuv;
-    const b15 = this.bit15 ? 0x8000 : 0;
-    const cOff = (yb >> 1) * 32 + (yb & 1) * 4;
-    const yOff = (2 + yb) * 64;
-    for (let py = 0; py < 8; py++) {
-      for (let px = 0; px < 8; px += 2) {
-        let w = 0;
-        for (let j = 0; j < 2; j++) {
-          const ci = cOff + (py >> 1) * 8 + ((px + j) >> 1);
-          const c = this.rgb(yuv[yOff + py * 8 + px + j], yuv[ci], yuv[64 + ci]);
-          let r = ((c & 0xff) + 4) >> 3;
-          let g = (((c >> 8) & 0xff) + 4) >> 3;
-          let b = (((c >> 16) & 0xff) + 4) >> 3;
-          if (r > 31) r = 31;
-          if (g > 31) g = 31;
-          if (b > 31) b = 31;
-          w |= (r | (g << 5) | (b << 10) | b15) << (j * 16);
-        }
-        this.pushWord(w);
-      }
-    }
+  /** 15-bit pixel (without bit 15): one rounding from the unrounded colour sum. */
+  private rgb15(y: number, cr: number, cb: number): number {
+    return this.c5(y, 359 * cr) | (this.c5(y, Mdec.gTerm(cr, cb)) << 5) | (this.c5(y, 454 * cb) << 10);
   }
 
-  private outputColour15(): void {
-    const yuv = this.yuv;
-    const b15 = this.bit15 ? 0x8000 : 0;
-    for (let py = 0; py < 16; py++) {
-      for (let px = 0; px < 16; px += 2) {
-        let w = 0;
-        for (let j = 0; j < 2; j++) {
-          const x = px + j;
-          const yb = (py >> 3) * 2 + (x >> 3);
-          const ci = (py >> 1) * 8 + (x >> 3) * 4 + ((x & 7) >> 1);
-          const c = this.rgb(yuv[(2 + yb) * 64 + (py & 7) * 8 + (x & 7)], yuv[ci], yuv[64 + ci]);
-          let r = ((c & 0xff) + 4) >> 3;
-          let g = (((c >> 8) & 0xff) + 4) >> 3;
-          let b = (((c >> 16) & 0xff) + 4) >> 3;
-          if (r > 31) r = 31;
-          if (g > 31) g = 31;
-          if (b > 31) b = 31;
-          w |= (r | (g << 5) | (b << 10) | b15) << (j * 16);
-        }
-        this.pushWord(w);
-      }
-    }
-  }
-
-  /** 24-bit: the whole 16x16 macroblock in raster order (768 bytes = 192 words). */
-  private outputColour24(): void {
-    const yuv = this.yuv;
-    const st = this.stage;
-    let o = 0;
-    for (let py = 0; py < 16; py++) {
-      for (let px = 0; px < 16; px++) {
-        const yb = (py >> 3) * 2 + (px >> 3);
-        const Y = yuv[(2 + yb) * 64 + (py & 7) * 8 + (px & 7)];
-        const ci = (py >> 1) * 8 + ((px >> 3) * 4) + ((px & 7) >> 1);
-        const c = this.rgb(Y, yuv[ci], yuv[64 + ci]);
-        st[o++] = c & 0xff;
-        st[o++] = (c >> 8) & 0xff;
-        st[o++] = (c >> 16) & 0xff;
-      }
-    }
-    for (let i = 0; i < o; i += 4) {
-      this.pushWord(st[i] | (st[i + 1] << 8) | (st[i + 2] << 16) | (st[i + 3] << 24));
-    }
+  private c5(y: number, term: number): number {
+    let v = y * 256 + term;
+    if (v < -0x8000) v = -0x8000;
+    else if (v > 0x7fff) v = 0x7fff;
+    if (this.signed) return ((v + 0x400) >> 11) & 31;
+    const q = (v + 0x8400) >> 11;
+    return q > 31 ? 31 : q;
   }
 }
-
-// IDCT fixed point parameters (see header comment).
-const IDCT_SCS1 = 2;
-const IDCT_SCS2 = 4;
-const IDCT_P1 = 10;
-const IDCT_S1 = 3;
-const IDCT_R1 = 0;
-const IDCT_P2 = 3;
-const IDCT_S2 = 10;
-const IDCT_R2 = 531;
-const IDCT_CL = 8192;

@@ -28,6 +28,19 @@
  *    floor(cycles per line / divider) dots (320 px: 426 dots/line, frame
  *    = 263*426 = 112038 dots; hardware measures 112028-112034 with overhead,
  *    and 198.3 dots per 1011 CPU cycles).
+ *  - A CPU read of a timer register freezes that timer for READ_FREEZE cycles
+ *    after the value is sampled (those ticks are lost). Hardware: a counter
+ *    read costs 3 cycles like any internal I/O read (cpu/access-time reads
+ *    timer 0 while timer 2 measures), yet two reads of a timer 1000 delay-loop
+ *    cycles apart differ by 1011 = 1010 instructions + 1, and the sync-mode
+ *    test loop (123 instructions incl. two reads of the measured timer)
+ *    advances it by exactly 123 per iteration: each read hides 2 of its ticks.
+ *
+ * Video edges arrive with their exact (fractional) CPU-cycle time, which may
+ * lie before sched.now (the GPU event is dispatched after the instruction that
+ * crossed it). Every external entry point (MMIO access, timer event) first
+ * lets the GPU deliver all edges up to sched.now (bindVideoSync), so a timer is
+ * never synced past an edge it has not seen.
  */
 import type { Interrupts } from './irq';
 import type { EventId, Scheduler } from './scheduler';
@@ -43,8 +56,10 @@ const NTSC_CPL = 3413;
 const PAL_CPL = 3406;
 /** CPU cycles after a line anchor beyond which the dot clock runs uncapped (no hblank seen). */
 const DOT_CUT = 3300;
-/** Max distance (CPU cycles) of an hblank callback from the predicted line boundary. */
-const ANCHOR_TOL = 48;
+/** Max distance (CPU cycles) of an hblank edge from the predicted line boundary to complete a full line. */
+const ANCHOR_TOL = 1;
+/** Ticks of a timer lost after each CPU read of one of its registers (see header). */
+export const READ_FREEZE = 2;
 
 class Counter {
   counter = 0;
@@ -61,6 +76,10 @@ class Counter {
   skip = 0;
   /** Slow sources: the counter still reads `target` before this time (reset 1 cycle after the hit). */
   showTargetUntil = -1;
+  /** End of the clock freeze after a register read (0 = none pending). */
+  freezeUntil = 0;
+  /** System clock cycles this timer's clock (and /8 prescaler) has been frozen in total. */
+  off = 0;
   event: EventId = 0;
 }
 
@@ -80,6 +99,8 @@ export class Timers implements MmioDevice, VideoTimingSink {
   private linesThisFrame = 0;
   private dotLineV = NTSC_CPL;
   private lastAnchor = -1;
+  /** Delivers all video edges due up to sched.now (set by the GPU). */
+  private videoSync: (() => void) | null = null;
 
   constructor(
     private readonly sched: Scheduler,
@@ -87,6 +108,7 @@ export class Timers implements MmioDevice, VideoTimingSink {
   ) {
     for (let i = 0; i < 3; i++) {
       this.t[i].event = sched.register(`timer${i}`, () => {
+        if (this.videoSync !== null) this.videoSync();
         this.sync(i);
         this.reschedule(i);
       });
@@ -113,8 +135,10 @@ export class Timers implements MmioDevice, VideoTimingSink {
       c.freeRun = false;
       c.skip = 0;
       c.showTargetUntil = -1;
+      c.freezeUntil = 0;
+      c.off = 0;
       c.src = SRC_SYS;
-      c.syncTick = this.tickAt(SRC_SYS, this.sched.now);
+      c.syncTick = this.tickAt(SRC_SYS, this.sched.now, 0);
       c.counting = true;
       this.sched.cancel(c.event);
     }
@@ -122,10 +146,16 @@ export class Timers implements MmioDevice, VideoTimingSink {
 
   // ------------------------------------------------------------------- MMIO
 
+  /** Called by the GPU: `sync` delivers every video edge due up to sched.now. */
+  bindVideoSync(sync: () => void): void {
+    this.videoSync = sync;
+  }
+
   read(addr: number, size: number): number {
     const i = (addr >> 4) & 3;
     if (i === 3) return 0;
     const c = this.t[i];
+    if (this.videoSync !== null) this.videoSync();
     this.sync(i);
     let v: number;
     switch (addr & 0xc) {
@@ -142,6 +172,10 @@ export class Timers implements MmioDevice, VideoTimingSink {
       default:
         v = 0;
     }
+    if (c.src !== SRC_HBL) {
+      c.freezeUntil = this.sched.now + READ_FREEZE;
+      if (this.sched.isScheduled(c.event)) this.reschedule(i);
+    }
     v >>>= (addr & 3) * 8;
     return size === 4 ? v >>> 0 : size === 2 ? v & 0xffff : v & 0xff;
   }
@@ -151,6 +185,7 @@ export class Timers implements MmioDevice, VideoTimingSink {
     if (i === 3) return;
     const c = this.t[i];
     const v = (value << ((addr & 3) * 8)) & 0xffff;
+    if (this.videoSync !== null) this.videoSync();
     this.sync(i);
     switch (addr & 0xc) {
       case 0:
@@ -166,7 +201,8 @@ export class Timers implements MmioDevice, VideoTimingSink {
         c.irqDone = false;
         c.freeRun = false;
         c.src = this.srcOf(i);
-        c.syncTick = this.tickAt(c.src, this.sched.now);
+        c.freezeUntil = 0;
+        c.syncTick = this.tickAt(c.src, this.sched.now, c.off);
         c.counting = this.computeCounting(i);
         break;
       case 8:
@@ -180,21 +216,23 @@ export class Timers implements MmioDevice, VideoTimingSink {
 
   // ------------------------------------------------------- VideoTimingSink
 
-  hblank(active: boolean): void {
-    this.sync(0);
-    this.sync(1);
+  /** Hblank edge at CPU time `t` (exact, may be fractional and earlier than sched.now). */
+  hblank(active: boolean, t: number = this.sched.now): void {
+    this.syncTo(0, t);
+    this.syncTo(1, t);
     if (active) {
-      this.anchorLine();
-      this.sync(0);
+      this.anchorLine(t);
+      this.syncTo(0, t);
     }
     this.hblankActive = active;
     if (active) this.hblankCount++;
     this.gate(0, active);
-    if (active && this.t[1].src === SRC_HBL) this.sync(1);
+    if (active && this.t[1].src === SRC_HBL) this.syncTo(1, t);
     this.reschedule(0);
   }
 
-  vblank(active: boolean): void {
+  /** Vblank edge at CPU time `t` (exact, may be fractional and earlier than sched.now). */
+  vblank(active: boolean, t: number = this.sched.now): void {
     if (active) {
       // Lines per frame tell the video standard, hence the dot clock's line length.
       const n = this.linesThisFrame;
@@ -202,17 +240,17 @@ export class Timers implements MmioDevice, VideoTimingSink {
       else if (n >= 250 && n <= 275) this.dotLineV = NTSC_CPL;
       this.linesThisFrame = 0;
     }
-    this.sync(1);
+    this.syncTo(1, t);
     this.vblankActive = active;
     this.gate(1, active);
     this.reschedule(1);
   }
 
-  setDotClockDivider(divider: number): void {
+  setDotClockDivider(divider: number, t: number = this.sched.now): void {
     if (divider === this.dotDiv) return;
-    this.sync(0);
-    const now = this.sched.now;
-    this.dotSegBase = this.tickAt(SRC_DOT, now);
+    this.syncTo(0, t);
+    const now = t;
+    this.dotSegBase = this.tickAt(SRC_DOT, now, 0);
     this.dotSegStart = now;
     this.dotDiv = divider;
     if (this.lastAnchor >= 0 && now - this.lastAnchor < DOT_CUT) {
@@ -227,25 +265,20 @@ export class Timers implements MmioDevice, VideoTimingSink {
   // --------------------------------------------------------------- internal
 
   /**
-   * Start of hblank: one per scanline, used as the dot clock divider's line
-   * boundary. The callback may run some cycles after the exact video event
-   * (the CPU finishes its instruction first), so the boundary is predicted
-   * from the previous one and the known line length; the prediction is
-   * pulled towards the earliest observed call, i.e. the exact event time.
+   * Start of hblank at exact time `now`: one per scanline, used as the dot
+   * clock divider's line boundary. An edge one line length after the previous
+   * one completes a full line of dots; any other (display range change,
+   * first edge) counts the dots that elapsed.
    */
-  private anchorLine(): void {
-    const now = this.sched.now;
-    let a = now;
+  private anchorLine(now: number): void {
+    const a = now;
     let full = false;
     if (this.lastAnchor >= 0) {
       const e = this.lastAnchor + (this.dotLineV * 7) / 11;
-      if (Math.abs(now - e) <= ANCHOR_TOL) {
-        a = e < now ? e : now;
-        full = this.dotSegCap !== Infinity;
-      }
+      if (Math.abs(now - e) <= ANCHOR_TOL) full = this.dotSegCap !== Infinity;
     }
     // Only a full line's worth of dots; a re-sync (display range change) counts what elapsed.
-    const done = full ? this.dotSegCap : this.tickAt(SRC_DOT, now) - this.dotSegBase;
+    const done = full ? this.dotSegCap : this.tickAt(SRC_DOT, now, 0) - this.dotSegBase;
     this.dotSegBase += done;
     this.dotSegStart = a;
     this.dotSegCap = Math.floor(this.dotLineV / this.dotDiv);
@@ -260,13 +293,16 @@ export class Timers implements MmioDevice, VideoTimingSink {
     return mode & 0x200 ? SRC_SYS8 : SRC_SYS;
   }
 
-  /** Monotonic tick count of a clock source at absolute time t. */
-  private tickAt(src: number, t: number): number {
+  /**
+   * Monotonic tick count of a clock source at absolute time t; `off` = cycles
+   * the timer's own clock was frozen (system clock sources only).
+   */
+  private tickAt(src: number, t: number, off: number): number {
     switch (src) {
       case SRC_SYS:
-        return t;
+        return Math.floor(t - off);
       case SRC_SYS8:
-        return Math.floor(t / 8);
+        return Math.floor((t - off) / 8);
       case SRC_DOT: {
         const dt = t - this.dotSegStart;
         const div7 = 7 * this.dotDiv;
@@ -284,13 +320,13 @@ export class Timers implements MmioDevice, VideoTimingSink {
     }
   }
 
-  /** Earliest absolute time at which tickAt(src, t) >= k (time-based sources only). */
-  private timeOfTick(src: number, k: number): number {
+  /** Earliest absolute time at which tickAt(src, t, off) >= k (time-based sources only). */
+  private timeOfTick(src: number, k: number, off: number): number {
     switch (src) {
       case SRC_SYS:
-        return k;
+        return k + off;
       case SRC_SYS8:
-        return k * 8;
+        return k * 8 + off;
       default: {
         const d = k - this.dotSegBase;
         const div7 = 7 * this.dotDiv;
@@ -342,11 +378,30 @@ export class Timers implements MmioDevice, VideoTimingSink {
 
   /** Bring timer i up to sched.now. */
   private sync(i: number): void {
+    this.syncTo(i, this.sched.now);
+  }
+
+  /** Bring timer i up to time t (a no-op if it is already past t). */
+  private syncTo(i: number, t: number): void {
     const c = this.t[i];
-    const tk = this.tickAt(c.src, this.sched.now);
+    if (c.freezeUntil !== 0) {
+      if (c.src === SRC_DOT) {
+        // External clock: the dots during the freeze are lost.
+        const fk = this.tickAt(SRC_DOT, t < c.freezeUntil ? t : c.freezeUntil, 0);
+        if (fk > c.syncTick) c.syncTick = fk;
+        if (t >= c.freezeUntil) c.freezeUntil = 0;
+      } else {
+        // Internal clock (and /8 prescaler) stopped.
+        if (t < c.freezeUntil) return;
+        c.off += READ_FREEZE;
+        c.freezeUntil = 0;
+      }
+    }
+    const tk = this.tickAt(c.src, t, c.off);
     const n = tk - c.syncTick;
+    if (n <= 0) return;
     c.syncTick = tk;
-    if (n > 0 && c.counting) this.applyTicks(i, n);
+    if (c.counting) this.applyTicks(i, n);
   }
 
   private applyTicks(i: number, n: number): void {
@@ -397,7 +452,7 @@ export class Timers implements MmioDevice, VideoTimingSink {
         else {
           cnt = 0;
           if (n === 0) {
-            const ht = c.src === SRC_HBL ? this.sched.now : this.timeOfTick(c.src, c.syncTick);
+            const ht = c.src === SRC_HBL ? this.sched.now : this.timeOfTick(c.src, c.syncTick, c.off);
             c.showTargetUntil = ht + 1;
           }
         }
@@ -470,7 +525,11 @@ export class Timers implements MmioDevice, VideoTimingSink {
       sched.cancel(c.event);
       return;
     }
-    const at = this.timeOfTick(c.src, c.syncTick + d);
+    // During a read freeze the counter resumes at freezeUntil.
+    let at: number;
+    if (c.freezeUntil === 0) at = this.timeOfTick(c.src, c.syncTick + d, c.off);
+    else if (c.src === SRC_DOT) at = this.timeOfTick(SRC_DOT, this.tickAt(SRC_DOT, c.freezeUntil, 0) + d, 0);
+    else at = this.timeOfTick(c.src, c.syncTick + d, c.off + READ_FREEZE);
     sched.scheduleAt(c.event, at > sched.now ? at : sched.now + 1);
   }
 }

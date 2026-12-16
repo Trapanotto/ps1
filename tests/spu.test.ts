@@ -114,4 +114,37 @@ describe('SPU', () => {
     expect(spu.dmaRead()).toBe(0x04030201);
     expect(spu.dmaRead()).toBe(0x08070605);
   });
+
+  it('transfer FIFO: busy flag and DREQ pacing', () => {
+    const { sched, spu } = setup();
+    expect(spu.read(B + 0x1ae, 2) & 0x400).toBe(0);
+    expect(spu.dmaReadyAt(16)).toBeLessThanOrEqual(sched.now);
+    for (let i = 0; i < 16; i++) spu.dmaWrite(0);
+    expect(spu.read(B + 0x1ae, 2) & 0x400).toBe(0x400);
+    const t = spu.dmaReadyAt(16);
+    expect(t).toBeGreaterThan(sched.now + 100);
+    sched.now = t - 1;
+    expect(spu.read(B + 0x1ae, 2) & 0x400).toBe(0x400);
+    sched.now = t;
+    expect(spu.read(B + 0x1ae, 2) & 0x400).toBe(0);
+  });
+
+  it('ADPCM stream keeps running (ENDX) after the envelope is Off', () => {
+    const { spu } = setup();
+    // one block, flags = loop end + repeat (3): voice loops forever
+    upload(spu, 0x1000, [0x00, 0x03, 0x11, 0x11]);
+    spu.write(B + 0x04, 2, 0x4000); // pitch 1.0
+    spu.write(B + 0x06, 2, 0x1000 >> 3);
+    spu.write(B + 0x08, 2, 0x000f);
+    spu.write(B + 0x0a, 2, 0x0000);
+    spu.write(B + 0x188, 2, 1);
+    spu.tick();
+    spu.write(B + 0x18c, 2, 1);
+    for (let i = 0; i < 20; i++) spu.tick();
+    expect(spu.read(B + 0x0c, 2)).toBe(0);
+    spu.write(B + 0x188, 2, 0); // no-op
+    spu.regs[0xce] = 0;
+    for (let i = 0; i < 40; i++) spu.tick();
+    expect(spu.regs[0xce] & 1).toBe(1);
+  });
 });
