@@ -1,5 +1,7 @@
 // Ring-buffer sink for the emulator's stereo samples. Plain JS, served from /audio-worklet.js.
 const RING_FRAMES = 8192; // ~186 ms at 44.1 kHz
+/** Frames collected before playback starts, also after running dry: one short gap instead of crackling. */
+const PREBUFFER_FRAMES = 2048;
 
 class Ps1SinkProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -9,12 +11,14 @@ class Ps1SinkProcessor extends AudioWorkletProcessor {
     this.read = 0;
     this.count = 0;
     this.quanta = 0;
+    this.playing = false;
 
     this.port.onmessage = (e) => {
       const msg = e.data;
       if (msg.type === 'clear') {
         this.read = 0;
         this.count = 0;
+        this.playing = false;
         return;
       }
       const d = msg.data; // interleaved L, R floats
@@ -38,14 +42,16 @@ class Ps1SinkProcessor extends AudioWorkletProcessor {
     if (!out || out.length < 2) return true;
     const L = out[0];
     const R = out[1];
+    if (!this.playing && this.count >= PREBUFFER_FRAMES) this.playing = true;
     for (let i = 0; i < L.length; i++) {
-      if (this.count > 0) {
+      if (this.playing && this.count > 0) {
         L[i] = this.left[this.read];
         R[i] = this.right[this.read];
         this.read = (this.read + 1) % RING_FRAMES;
         this.count--;
       } else {
-        // Underrun: silence.
+        // Underrun: silence until refilled.
+        this.playing = false;
         L[i] = 0;
         R[i] = 0;
       }

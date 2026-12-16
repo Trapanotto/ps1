@@ -69,6 +69,11 @@ export class AudioOutput implements AudioSink {
     this.node?.port.postMessage({ type: 'clear' });
   }
 
+  /** True while the sound card is consuming samples. */
+  get active(): boolean {
+    return this.node !== null && this.ctx?.state === 'running';
+  }
+
   /** Approximate number of stereo frames queued for playback (worklet + local batch). */
   get bufferedSamples(): number {
     return this.fill + this.n / 2;

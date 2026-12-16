@@ -7,8 +7,10 @@ import { Input, inputOptions } from './frontend/input';
 import * as storage from './frontend/storage';
 
 const BIOS_SIZE = 512 * 1024;
-const NTSC_HZ = 60000 / 1001; // 59.94
-const PAL_HZ = 50;
+const CYCLES_PER_MS = 33868.8;
+/** Audio queue level (stereo frames, ~58 ms) the pacing steers towards, and its maximum speed correction. */
+const AUDIO_TARGET = 2560;
+const AUDIO_MAX_CORRECTION = 0.005;
 const MAX_CATCHUP_FRAMES = 3;
 const MAX_FRAME_GAP_MS = 250;
 const CARD_SAVE_INTERVAL_MS = 1000;
@@ -42,6 +44,8 @@ let psx: Psx | null = null;
 let running = false;
 let lastFrameTime = 0;
 let accumulator = 0;
+/** Emulated milliseconds run since statsStart. */
+let statsEmulated = 0;
 let lastCardSave = 0;
 let statsStart = 0;
 let statsFrames = 0;
@@ -108,24 +112,31 @@ function onFrame(now: number): void {
     accumulator = 0;
     statsStart = now;
     statsFrames = 0;
+    statsEmulated = 0;
     return;
   }
 
-  // Emulated frames are paced by wall-clock time, not by the monitor refresh rate.
-  const period = 1000 / (emu.gpu.isPal ? PAL_HZ : NTSC_HZ);
-  accumulator += Math.min(now - lastFrameTime, MAX_FRAME_GAP_MS);
+  // Paced by wall-clock time against emulated CPU time, not by the monitor refresh rate or a
+  // nominal 60/50 Hz: a real NTSC frame is longer (59.29 Hz), and assuming 59.94 Hz overfills
+  // the audio queue. A correction of at most 0.5 % absorbs sound card clock drift.
+  const level = (AUDIO_TARGET - audio.bufferedSamples) / AUDIO_TARGET;
+  const rate = audio.active ? 1 + Math.max(-1, Math.min(1, level)) * AUDIO_MAX_CORRECTION : 1;
+  accumulator += Math.min(now - lastFrameTime, MAX_FRAME_GAP_MS) * rate;
   lastFrameTime = now;
   input.update(emu.pads[0]);
 
   let frames = 0;
   try {
-    while (accumulator >= period) {
+    while (accumulator > 0) {
       if (frames === MAX_CATCHUP_FRAMES) {
         accumulator = 0; // too far behind: drop the remainder instead of spiralling
         break;
       }
+      const before = emu.sched.now;
       emu.runFrame();
-      accumulator -= period;
+      const ran = (emu.sched.now - before) / CYCLES_PER_MS;
+      accumulator -= ran;
+      statsEmulated += ran;
       frames++;
     }
   } catch (err) {
@@ -143,10 +154,11 @@ function onFrame(now: number): void {
   const elapsed = now - statsStart;
   if (elapsed >= 1000) {
     const fps = (statsFrames * 1000) / elapsed;
-    const speed = (statsFrames * period * 100) / elapsed;
+    const speed = (statsEmulated * 100) / elapsed;
     statsEl.textContent = `${fps.toFixed(1)} FPS · ${speed.toFixed(0)} %`;
     statsStart = now;
     statsFrames = 0;
+    statsEmulated = 0;
   }
 }
 
