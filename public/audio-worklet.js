@@ -12,29 +12,35 @@ class Ps1SinkProcessor extends AudioWorkletProcessor {
     this.count = 0;
     this.quanta = 0;
     this.playing = false;
-
+    this.underruns = 0;
+    /** Channel to the emulation worker, delivered as the first message from the page. */
+    this.source = null;
     this.port.onmessage = (e) => {
-      const msg = e.data;
-      if (msg.type === 'clear') {
-        this.read = 0;
-        this.count = 0;
-        this.playing = false;
-        return;
-      }
-      const d = msg.data; // interleaved L, R floats
-      const frames = d.length >> 1;
-      for (let i = 0; i < frames; i++) {
-        if (this.count === RING_FRAMES) {
-          // Overflow: drop the oldest frame to keep latency bounded.
-          this.read = (this.read + 1) % RING_FRAMES;
-          this.count--;
-        }
-        const w = (this.read + this.count) % RING_FRAMES;
-        this.left[w] = d[2 * i];
-        this.right[w] = d[2 * i + 1];
-        this.count++;
-      }
+      this.source = e.data;
+      this.source.onmessage = (m) => this.receive(m.data);
     };
+  }
+
+  receive(msg) {
+    if (msg.type === 'clear') {
+      this.read = 0;
+      this.count = 0;
+      this.playing = false;
+      return;
+    }
+    const d = msg.data; // interleaved L, R floats
+    const frames = d.length >> 1;
+    for (let i = 0; i < frames; i++) {
+      if (this.count === RING_FRAMES) {
+        // Overflow: drop the oldest frame to keep latency bounded.
+        this.read = (this.read + 1) % RING_FRAMES;
+        this.count--;
+      }
+      const w = (this.read + this.count) % RING_FRAMES;
+      this.left[w] = d[2 * i];
+      this.right[w] = d[2 * i + 1];
+      this.count++;
+    }
   }
 
   process(inputs, outputs) {
@@ -51,13 +57,17 @@ class Ps1SinkProcessor extends AudioWorkletProcessor {
         this.count--;
       } else {
         // Underrun: silence until refilled.
+        if (this.playing) this.underruns++;
         this.playing = false;
         L[i] = 0;
         R[i] = 0;
       }
     }
-    // Report fill level about every 46 ms.
-    if ((++this.quanta & 7) === 0) this.port.postMessage({ fill: this.count });
+    // Report fill level about every 23 ms.
+    if ((++this.quanta & 7) === 0 && this.source) {
+      this.source.postMessage({ fill: this.count, underruns: this.underruns });
+      this.underruns = 0;
+    }
     return true;
   }
 }

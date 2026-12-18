@@ -1,13 +1,16 @@
 /**
  * Drives the real page in headless Edge into a Gran Turismo race and logs speed and audio buffer.
- * node tools/ui-check.mjs [--seconds N] [--png out/ui.png]   (needs the dev server)
+ * node tools/ui-check.mjs [--seconds N] [--png out/ui.png] [--url http://localhost:5173/]
+ * Needs the dev or preview server, and BIOS and disc image in the current folder.
  */
 import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 const arg = (n, d) => { const i = process.argv.indexOf(n); return i < 0 ? d : process.argv[i + 1]; };
-const seconds = Number(arg('--seconds', '165'));
+const seconds = Number(arg('--seconds', '170'));
+const profile = arg('--profile', ''); // writes a CPU profile of the worker
+const url = arg('--url', 'http://localhost:5173/');
 const png = arg('--png', 'out/ui.png');
 const exe = arg('--browser', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe');
 const dir = mkdtempSync(join(tmpdir(), 'ps1-ui-'));
@@ -17,50 +20,88 @@ const ws = new WebSocket(wsUrl);
 await new Promise((r) => (ws.onopen = r));
 let id = 0, sessionId;
 const pending = new Map();
+let workerSession;
 ws.onmessage = (e) => {
   const m = JSON.parse(e.data);
   if (m.method === 'Runtime.exceptionThrown') console.log('EXCEPTION', m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
+  if (m.method === 'Target.attachedToTarget' && m.params.targetInfo.type === 'worker') workerSession = m.params.sessionId;
   const p = pending.get(m.id); if (p) { pending.delete(m.id); m.error ? p[1](new Error(m.error.message)) : p[0](m.result); }
 };
-const send = (method, params = {}) => new Promise((res, rej) => { pending.set(++id, [res, rej]); ws.send(JSON.stringify({ id, method, params, sessionId })); });
+const send = (method, params = {}, session = sessionId) => new Promise((res, rej) => { pending.set(++id, [res, rej]); ws.send(JSON.stringify({ id, method, params, sessionId: session })); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const run = async (expression) => { const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result.value; };
 try {
   const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
   sessionId = (await send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
   await send('Emulation.setFocusEmulationEnabled', { enabled: true }); await send('Runtime.enable'); await send('Page.enable');
+  await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
   await send('Page.addScriptToEvaluateOnNewDocument', { source: `
     // A headless window can be reported as hidden (locked or sleeping screen), which pauses the app.
-    Object.defineProperty(document, 'hidden', { get: () => false });
-    window.m = { fills: [], n: 0, busy: 0, worst: 0 }; let port = null;
-    const post = MessagePort.prototype.postMessage;
-    MessagePort.prototype.postMessage = function (...a) { if (!port && a[0] && a[0].type === 'samples') { port = this; this.addEventListener('message', (e) => e.data && 'fill' in e.data && window.m.fills.push(e.data.fill)); } return post.apply(this, a); };
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
     // Fixed 60 Hz instead of the display's vsync, which stops while the screen is off.
-    let next = performance.now(); const raf = (cb) => { next = Math.max(next + 1000 / 60, performance.now()); setTimeout(() => cb(performance.now()), next - performance.now()); return 0; };
-    window.requestAnimationFrame = (cb) => raf((t) => { const a = performance.now(); cb(t); const d = performance.now() - a; const m = window.m; m.n++; m.busy += d; m.worst = Math.max(m.worst, d); });` });
-  await send('Page.navigate', { url: 'http://localhost:5173/' });
-  await sleep(3000);
-  console.log('bios:', await run(`document.getElementById('message').textContent`));
-  console.log('disc:', await run(`(async () => { const base = 'Gran Turismo (USA) (v1.1)', dt = new DataTransfer();
-    for (const x of ['.cue', '.bin']) dt.items.add(new File([await (await fetch('/' + encodeURIComponent(base + x))).blob()], base + x));
-    const i = document.getElementById('file-disc'); i.files = dt.files; i.dispatchEvent(new Event('change'));
-    for (let k = 0; k < 200 && !document.getElementById('message').textContent.startsWith('Disc'); k++) await new Promise((r) => setTimeout(r, 100));
-    return document.getElementById('message').textContent; })()`));
+    window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 16);
+    // Collect the statistics the emulation worker sends to the page.
+    window.stats = [];
+    window.Worker = class extends Worker { constructor(...a) { super(...a); this.addEventListener('message', (e) => e.data.type === 'stats' && window.stats.push(e.data)); } };` });
+  await send('Page.navigate', { url });
+  await sleep(2000);
+  const { root } = await send('DOM.getDocument');
+  const choose = async (selector, files) => send('DOM.setFileInputFiles', { nodeId: (await send('DOM.querySelector', { nodeId: root.nodeId, selector })).nodeId, files });
+  const text = (sel) => run(`document.querySelector('${sel}').textContent`);
+  const until = async (what) => { for (let k = 0; k < 300; k++) { if ((await text('#message')).startsWith(what)) return; await sleep(100); } throw new Error('timeout: ' + what + ' / ' + (await text('#message'))); };
+  await choose('#file-bios', [resolve('SCPH1001.BIN')]);
+  await until('BIOS geladen');
+  await choose('#file-disc', ['Gran Turismo (USA) (v1.1).cue', 'Gran Turismo (USA) (v1.1).bin'].map((f) => resolve(f)));
+  await until('Disc geladen');
+  console.log(await text('#message'));
+  // Reads the canvas itself: a page screenshot can wait a long time for a frame in a headless window.
+  const shot = async (file) => { const t = Date.now(); writeFileSync(file, Buffer.from((await run(`document.getElementById('display').toDataURL('image/png')`)).split(',')[1], 'base64')); if (Date.now() - t > 2000) console.log('slow screenshot: ' + (Date.now() - t) + ' ms'); };
+  const report = async (label) => console.log(label + await run(`(() => { const s = window.stats.splice(0); if (!s.length) return 'no stats'; const f = (k) => s.map((x) => x[k]); const avg = (k) => f(k).reduce((a, b) => a + b, 0) / s.length;
+    return 'speed ' + avg('speed').toFixed(1) + ' % (min ' + Math.min(...f('speed')).toFixed(0) + '), load ' + avg('load').toFixed(0) + ' %, worst frame ' + Math.max(...f('worstMs')).toFixed(0) + ' ms, audio ' + Math.min(...f('audioMin')) + '..' + Math.max(...f('audioMax')) + ', underruns ' + f('underruns').reduce((a, b) => a + b, 0); })()`));
   const keyEv = (type, key) => send('Input.dispatchKeyEvent', { type, key });
+  if (profile) {
+    await sleep(Number(arg('--profile-at', '20')) * 1000);
+    await send('Profiler.enable', {}, workerSession);
+    await send('Profiler.start', {}, workerSession);
+    await sleep(8000);
+    writeFileSync(profile, JSON.stringify((await send('Profiler.stop', {}, workerSession)).profile));
+    await report('profiled: ');
+  }
+  if (process.argv.includes('--card')) {
+    // Saves through the game's own menu and looks for the card in IndexedDB.
+    const tap = async (key, wait = 700) => { await keyEv('keyDown', key); await sleep(120); await keyEv('keyUp', key); await sleep(wait); };
+    const card = () => run(`new Promise((res) => { const r = indexedDB.open('ps1-web', 1); r.onsuccess = () => { const g = r.result.transaction('files').objectStore('files').get('memcard1'); g.onsuccess = () => { const d = g.result; res(d ? d.length + ' bytes, ' + d.reduce((n, b) => n + (b !== 0), 0) + ' non-zero, starts "' + String.fromCharCode(d[0], d[1]) + '"' : 'not stored'); }; }; })`);
+    console.log('card before:', await card());
+    await sleep(50000); await tap('Enter', 2000); await tap('Enter', 9000);
+    await shot(png.replace('.png', '-cardT.png'));
+    await tap('z', 12000);
+    await shot(png.replace('.png', '-card0.png'));
+    for (let i = 0; i < 5; i++) await tap('ArrowDown', 400);
+    for (let i = 1; i <= 10; i++) { await tap('ArrowLeft', 300); await tap('z', 6000); await shot(png.replace('.png', '-card' + i + '.png')); console.log('card after press ' + i + ':', await card()); }
+    await report('');
+    throw new Error('card check done');
+  }
   const t0 = Date.now();
-  let nextLog = 5;
-  await run('m.fills.length = 0; m.n = m.busy = m.worst = 0');
+  let nextLog = 10;
+  await run('stats.length = 0');
+  // Tap Cross/Start through the menus, then hold Cross (accelerate).
   for (let s = 0; s < seconds; s = (Date.now() - t0) / 1000) {
-    if (s > 50) { await keyEv('keyDown', 'z'); if (s < 60) await keyEv('keyDown', 'Enter'); await sleep(s > 110 ? 700 : 90); await keyEv('keyUp', 'z'); await keyEv('keyUp', 'Enter'); }
-    if (s >= nextLog) {
-      nextLog += 5;
-      writeFileSync(png.replace('.png', '-' + Math.round(s) + '.png'), Buffer.from((await send('Page.captureScreenshot', {})).data, 'base64'));
-      console.log(`${Math.round(s)}s ` + await run(`(() => { const x = window.m, f = x.fills; const r = document.getElementById('stats').textContent + ' | callbacks ' + (x.n / 5).toFixed(0) + '/s, busy ' + (x.busy / 50).toFixed(0) + '%, worst ' + x.worst.toFixed(0) + ' ms | audio fill ' + Math.min(...f) + '..' + Math.max(...f) + ', empty ' + f.filter((v) => v === 0).length + '/' + f.length; x.fills = []; x.n = x.busy = x.worst = 0; return r; })()`));
-    }
+    if (s > 50 && s < 125) { await keyEv('keyDown', 'z'); if (s < 60) await keyEv('keyDown', 'Enter'); await sleep(90); await keyEv('keyUp', 'z'); await keyEv('keyUp', 'Enter'); }
+    else if (s >= 125) await keyEv('keyDown', 'z');
+    if (s >= nextLog) { nextLog += 10; await report(Math.round(s) + 's '); await shot(png.replace('.png', '-' + Math.round(s) + '.png')); }
     await sleep(900);
   }
-  console.log('message:', await run(`document.getElementById('message').textContent`));
-  writeFileSync(png, Buffer.from((await send('Page.captureScreenshot', {})).data, 'base64'));
+  // The page's main thread is blocked 80 % of the time: the emulation must not notice.
+  await run('stats.length = 0; window.block = setInterval(() => { const t = performance.now(); while (performance.now() - t < 400); }, 500); 0');
+  await sleep(10000);
+  await run('clearInterval(window.block); 0');
+  await report('page blocked 80 %: ');
+  await shot(png);
+  const click = async (sel) => { await run(`document.querySelector('${sel}').click()`); await sleep(1500); return (await text('#btn-run')) + ' | ' + (await text('#stats')) + ' | ' + (await text('#message')); };
+  console.log('pause:  ', await click('#btn-run'));
+  console.log('resume: ', await click('#btn-run'));
+  console.log('reset:  ', await click('#btn-reset'));
+  console.log('hidden: ', await run(`(async () => { Object.defineProperty(document, 'hidden', { get: () => true }); document.dispatchEvent(new Event('visibilitychange')); await new Promise((r) => setTimeout(r, 500)); return document.getElementById('btn-run').textContent + ' | ' + document.getElementById('message').textContent; })()`));
   sessionId = undefined; await send('Browser.close');
 } finally {
   child.kill();

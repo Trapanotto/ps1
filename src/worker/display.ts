@@ -5,18 +5,18 @@ const MAX_WIDTH = 640;
 const MAX_HEIGHT = 512;
 
 /**
- * Converts the emulator's frame into the visible 4:3 canvas.
+ * Converts the emulator's frame into the visible 4:3 canvas (handed over by the page).
  * Pixels go to an offscreen canvas at native frame size, which is then scaled up.
  */
 export class Display {
-  private readonly ctx: CanvasRenderingContext2D;
-  private readonly offscreen = document.createElement('canvas');
-  private readonly offCtx: CanvasRenderingContext2D;
+  private readonly ctx: OffscreenCanvasRenderingContext2D;
+  private readonly offscreen = new OffscreenCanvas(1, 1);
+  private readonly offCtx: OffscreenCanvasRenderingContext2D;
   private readonly pixels: Uint32Array;
   private readonly bytes: Uint8ClampedArray<ArrayBuffer>;
   private image: ImageData | null = null;
 
-  constructor(private readonly canvas: HTMLCanvasElement) {
+  constructor(private readonly canvas: OffscreenCanvas) {
     const ctx = canvas.getContext('2d');
     const offCtx = this.offscreen.getContext('2d');
     if (!ctx || !offCtx) throw new Error('Canvas 2D wird nicht unterstützt');

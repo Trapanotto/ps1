@@ -1,5 +1,5 @@
 import { PadButton } from '../core/types';
-import type { PadState } from '../core/types';
+import type { PadInput } from '../worker/protocol';
 
 /** Keyboard keys by `KeyboardEvent.key` (letters lowercase). Layout-dependent, so labels match what is printed on the keys. */
 const KEY_MAP: Record<string, PadButton> = {
@@ -80,6 +80,8 @@ function gamepadButtons(pad: Gamepad | undefined): number {
 }
 
 const RUMBLE_MIN_INTERVAL_MS = 100;
+/** A steady rumble is restarted before its 1 s effect ends. */
+const RUMBLE_RENEW_MS = 800;
 
 /** Collects keyboard state via events and merges it with the first connected gamepad on each poll(). */
 export class Input {
@@ -87,11 +89,13 @@ export class Input {
   private rumbleKey = 0;
   private rumbleTime = -Infinity;
 
-  constructor() {
+  /** `onChange` is called as soon as a key changes, without waiting for the next poll. */
+  constructor(private readonly onChange: () => void) {
     window.addEventListener('keydown', (e) => this.onKey(e, true));
     window.addEventListener('keyup', (e) => this.onKey(e, false));
     window.addEventListener('blur', () => {
       this.keys = 0;
+      this.onChange();
     });
   }
 
@@ -101,32 +105,24 @@ export class Input {
     e.preventDefault();
     if (down) this.keys |= bit;
     else this.keys &= ~bit;
+    if (!e.repeat) this.onChange();
   }
 
-  /** Current pad state (OR of PadButton bits). */
-  poll(): number {
-    return this.keys | gamepadButtons(activeGamepad());
-  }
-
-  /** Writes buttons and stick axes into a pad and forwards its rumble outputs to the gamepad. */
-  update(pad: PadState): void {
+  /** Current buttons and stick axes of keyboard and gamepad combined. */
+  read(): PadInput {
     const g = activeGamepad();
-    pad.buttons = this.keys | gamepadButtons(g);
-    pad.analog = inputOptions.analog;
-    if (g && inputOptions.analog) {
-      pad.lx = axisByte(g.axes[0]);
-      pad.ly = axisByte(g.axes[1]);
-      pad.rx = axisByte(g.axes[2]);
-      pad.ry = axisByte(g.axes[3]);
-    } else {
-      pad.lx = pad.ly = pad.rx = pad.ry = 0x80;
-    }
-    this.applyRumble(g, pad.rumbleSmall, pad.rumbleLarge, performance.now());
+    const analog = inputOptions.analog;
+    const axis = (i: number) => (g && analog ? axisByte(g.axes[i]) : 0x80);
+    return { buttons: this.keys | gamepadButtons(g), analog, lx: axis(0), ly: axis(1), rx: axis(2), ry: axis(3) };
   }
 
-  private applyRumble(g: Gamepad | undefined, small: number, large: number, now: number): void {
+  /** Forwards the rumble outputs to the gamepad. Call regularly: effects are rate-limited and renewed. */
+  applyRumble(small: number, large: number): void {
+    const g = activeGamepad();
+    const now = performance.now();
     const key = (small ? 256 : 0) | large;
-    if (key === this.rumbleKey || now - this.rumbleTime < RUMBLE_MIN_INTERVAL_MS) return;
+    const age = now - this.rumbleTime;
+    if (key === this.rumbleKey ? key === 0 || age < RUMBLE_RENEW_MS : age < RUMBLE_MIN_INTERVAL_MS) return;
     const actuator = g?.vibrationActuator;
     if (!actuator) return;
     this.rumbleKey = key;
