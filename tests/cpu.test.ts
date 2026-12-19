@@ -232,6 +232,51 @@ describe('Cpu basics', () => {
     expect(g[31]).toBe((PROG + 0x10 + 8) >>> 0); // last link from bgezal
   });
 
+  it('a branch in the delay slot of a taken branch is relative to the first target (Amidog SLOT BR)', () => {
+    // b1 at +0x00 -> +0x40; b2 in its slot (offset 4). b2's delay slot is the instruction at +0x40, and b2
+    // continues at +0x40 + 4 + 16 = +0x54 (not +0x04 + 4 + 16 = +0x18).
+    const code = new Array(32).fill(nop);
+    code[0] = beq(0, 0, 15); // -> +0x40
+    code[1] = beq(0, 0, 4);
+    code[6] = addiu(2, 0, 0x18); // +0x18: target relative to b2 (wrong)
+    code[7] = self;
+    code[16] = addiu(1, 0, 1); // +0x40: b2's delay slot
+    code[17] = addiu(3, 0, 0x44); // +0x44: never reached
+    code[21] = addiu(2, 0, 0x54); // +0x54: target relative to the first target
+    code[22] = self;
+    start(m, code);
+    runCycles(m, 300);
+    const g = m.cpu.gpr;
+    expect(g[1]).toBe(1);
+    expect(g[2]).toBe(0x54);
+    expect(g[3]).toBe(0);
+  });
+
+  it('a link in the delay slot of a taken branch is first target + 4; J takes its region from there', () => {
+    const code = new Array(16).fill(nop);
+    code[0] = beq(0, 0, 7); // -> +0x20
+    code[1] = bgezal(0, 2); // taken: -> +0x20 + 4 + 8 = +0x2c, links +0x24
+    code[8] = addiu(1, 0, 1); // +0x20: bgezal's delay slot
+    code[9] = addiu(3, 0, 3); // +0x24: skipped
+    code[11] = addiu(4, 0, 4); // +0x2c
+    code[12] = self;
+    start(m, code);
+    runCycles(m, 300);
+    expect(m.cpu.gpr[1]).toBe(1);
+    expect(m.cpu.gpr[3]).toBe(0);
+    expect(m.cpu.gpr[31]).toBe((PROG + 0x24) >>> 0);
+    expect(m.cpu.gpr[4]).toBe(4);
+
+    // JAL in the delay slot of a JR into another 256 MB region: region and link follow the JR target.
+    const m2 = machine();
+    const far = 0xa0001000; // KSEG1
+    load(m2, far, [nop, self, nop]); // KSEG0 and KSEG1 share this RAM: the segment of pc tells them apart
+    start(m2, [lui(4, 0xa000), ori(4, 4, 0x1000), jr(4), jal(0x80001000), nop]);
+    runCycles(m2, 300);
+    expect(m2.cpu.gpr[31]).toBe((far + 4) >>> 0);
+    expect(m2.cpu.pc >>> 29).toBe(5);
+  });
+
   it('implements the load delay slot', () => {
     poke32(m, 0x1000, 0xcafebabe);
     start(m, [

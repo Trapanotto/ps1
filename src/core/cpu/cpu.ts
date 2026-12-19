@@ -4,6 +4,11 @@
  * Pipeline model
  *  - `pc` is the address of the next instruction, `nextPc` the one after it.
  *    Branches write `nextPc`, which gives the architectural delay slot.
+ *    Branch targets, the J/JAL region and link addresses are taken from the
+ *    address of the following instruction (`pc` at execute time), not from
+ *    branch + 4: for a branch in the delay slot of a taken branch that is the
+ *    first branch's target, so the second one's target is relative to it and
+ *    its link is first target + 4 (Amidog psxtest_cpx SLOT BR).
  *  - Load delay: a load (and MFC0/MFC2/CFC2) stores its result in the
  *    "next load" slot. After each instruction the previous pending load is
  *    committed, unless the instruction itself wrote the same register (the
@@ -294,7 +299,7 @@ export class Cpu {
               this.branchPending = true;
               this.branchTaken = true;
               wr = rd;
-              wv = pc + 8;
+              wv = this.pc + 4; // address after the delay slot (see the pipeline notes above)
               break;
             case 0x0c: // SYSCALL
               this.exception(EXC_SYS, instr);
@@ -439,52 +444,52 @@ export class Cpu {
           const taken = (rt & 1) !== 0 ? v >= 0 : v < 0;
           if ((rt & 0x1e) === 0x10) {
             wr = 31;
-            wv = pc + 8;
+            wv = this.pc + 4;
           }
           this.branchPending = true;
           if (taken) {
-            this.nextPc = (pc + 4 + (((instr << 16) >> 16) << 2)) >>> 0;
+            this.nextPc = (this.pc + (((instr << 16) >> 16) << 2)) >>> 0;
             this.branchTaken = true;
           }
           break;
         }
         case 0x02: // J
-          this.nextPc = (((pc + 4) & 0xf0000000) | ((instr & 0x3ffffff) << 2)) >>> 0;
+          this.nextPc = ((this.pc & 0xf0000000) | ((instr & 0x3ffffff) << 2)) >>> 0;
           this.branchPending = true;
           this.branchTaken = true;
           break;
         case 0x03: // JAL
-          this.nextPc = (((pc + 4) & 0xf0000000) | ((instr & 0x3ffffff) << 2)) >>> 0;
+          this.nextPc = ((this.pc & 0xf0000000) | ((instr & 0x3ffffff) << 2)) >>> 0;
           this.branchPending = true;
           this.branchTaken = true;
           wr = 31;
-          wv = pc + 8;
+          wv = this.pc + 4;
           break;
         case 0x04: // BEQ
           this.branchPending = true;
           if (gpr[rs] === gpr[rt]) {
-            this.nextPc = (pc + 4 + (((instr << 16) >> 16) << 2)) >>> 0;
+            this.nextPc = (this.pc + (((instr << 16) >> 16) << 2)) >>> 0;
             this.branchTaken = true;
           }
           break;
         case 0x05: // BNE
           this.branchPending = true;
           if (gpr[rs] !== gpr[rt]) {
-            this.nextPc = (pc + 4 + (((instr << 16) >> 16) << 2)) >>> 0;
+            this.nextPc = (this.pc + (((instr << 16) >> 16) << 2)) >>> 0;
             this.branchTaken = true;
           }
           break;
         case 0x06: // BLEZ
           this.branchPending = true;
           if ((gpr[rs] | 0) <= 0) {
-            this.nextPc = (pc + 4 + (((instr << 16) >> 16) << 2)) >>> 0;
+            this.nextPc = (this.pc + (((instr << 16) >> 16) << 2)) >>> 0;
             this.branchTaken = true;
           }
           break;
         case 0x07: // BGTZ
           this.branchPending = true;
           if ((gpr[rs] | 0) > 0) {
-            this.nextPc = (pc + 4 + (((instr << 16) >> 16) << 2)) >>> 0;
+            this.nextPc = (this.pc + (((instr << 16) >> 16) << 2)) >>> 0;
             this.branchTaken = true;
           }
           break;

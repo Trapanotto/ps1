@@ -356,12 +356,12 @@ describe('GPU DMA / busy timing', () => {
     expect(fill(1.25)).not.toBe(0); // drained as fast as it arrives: complete
   });
 
-  it('DREQ for an image-data block waits for room in the CPU->VRAM FIFO', () => {
+  it('DREQ for an image-data block does not wait for the CPU->VRAM FIFO (a full FIFO loses words)', () => {
     const { gpu, sched } = make();
     w0(gpu, 0xa0000000, xy(0, 0), xy(64, 1));
     for (let i = 0; i < 16; i++) gpu.dmaWrite(0);
-    expect(gpu.dmaReadyAt(16)).toBeCloseTo(sched.now + 16 * 1.25, 6);
-    expect(gpu.dmaReadyAt(4)).toBeCloseTo(sched.now + 4 * 1.25, 6);
+    expect(gpu.dmaReadyAt(16)).toBe(sched.now);
+    expect(gpu.dmaReadyAt(4)).toBe(sched.now);
   });
 
   it('GPUSTAT.28 is 0 while a command executes', () => {
@@ -397,9 +397,11 @@ describe('GPU register level (Amidog psxtest_gpu)', () => {
   const stat = (g: Gpu) => g.read(GP1, 4) >>> 0;
   const info = (g: Gpu, n: number) => g.write(GP1, 4, 0x10000000 | n);
   const latch = (g: Gpu, pix: number) => {
-    // VRAM write of one word, then read it back through GPUREAD: the GPUREAD latch now holds it
-    w0(g, 0xa0000000, xy(0, 0), xy(2, 1), pix >>> 0);
-    w0(g, 0xc0000000, xy(0, 0), xy(2, 1));
+    // VRAM write of two words, then read them back through GPUREAD: once a multi-word transfer is done the
+    // GPUREAD latch holds its first word (a one-word transfer leaves the old value)
+    w0(g, 0xa0000000, xy(0, 0), xy(4, 1), pix >>> 0, pix >>> 0);
+    w0(g, 0xc0000000, xy(0, 0), xy(4, 1));
+    expect(rd(g)).toBe(pix >>> 0);
     expect(rd(g)).toBe(pix >>> 0);
   };
 
@@ -463,5 +465,166 @@ describe('GPU register level (Amidog psxtest_gpu)', () => {
     expect((stat(gpu) >>> 26) & 1).toBe(0);
     expect((stat(gpu) >>> 28) & 1).toBe(1);
     w0(gpu, xy(1, 1)); // 4th word: executes
+  });
+});
+
+describe('GPU FIFO / GPUREAD (Amidog psxtest_gpu FIFO)', () => {
+  const rd = (g: Gpu) => g.read(GP0, 4) >>> 0;
+  const vramAt = (g: Gpu, x: number, y: number) => (g as unknown as { vram: Uint16Array }).vram[(y << 10) | x];
+  const fill = (g: Gpu, x: number, y: number, w: number, h: number, c: number) => w0(g, 0x02000000 | c, xy(x, y), xy(w, h));
+  const put = (g: Gpu, x: number, y: number, v: number) => w0(g, 0xa0000000, xy(x, y), xy(2, 1), v);
+
+  it('an odd-width VRAM read pairs its last pixel with the next pixel of the row', () => {
+    const { gpu } = make();
+    put(gpu, 0, 0, 0x02020101);
+    put(gpu, 2, 0, 0x04040303);
+    w0(gpu, 0xc0000000, xy(0, 0), xy(3, 1));
+    expect(rd(gpu)).toBe(0x02020101);
+    expect(rd(gpu)).toBe(0x04040303);
+  });
+
+  it('after a transfer of several words GPUREAD returns its first word, after a one-word transfer the old value', () => {
+    const { gpu } = make();
+    put(gpu, 0, 0, 0x11111111);
+    put(gpu, 2, 0, 0x22222222);
+    w0(gpu, 0xc0000000, xy(0, 0), xy(4, 1));
+    expect(rd(gpu)).toBe(0x11111111);
+    expect(rd(gpu)).toBe(0x22222222);
+    expect(rd(gpu)).toBe(0x11111111);
+    expect(rd(gpu)).toBe(0x11111111);
+    w0(gpu, 0xc0000000, xy(2, 0), xy(2, 1));
+    expect(rd(gpu)).toBe(0x22222222);
+    expect(rd(gpu)).toBe(0x11111111);
+  });
+
+  it('a fill sent while read data is pending runs only after the last word was read', () => {
+    const { gpu } = make();
+    put(gpu, 0, 0, 0x01010101);
+    w0(gpu, 0xc0000000, xy(0, 0), xy(2, 1));
+    fill(gpu, 0, 0, 16, 1, 0xffffff);
+    expect(rd(gpu)).toBe(0x01010101);
+    expect(vramAt(gpu, 0, 0)).toBe(0x7fff);
+    w0(gpu, 0xc0000000, xy(0, 0), xy(2, 1));
+    expect(rd(gpu)).toBe(0x7fff7fff);
+  });
+
+  it('writes beyond the 16 words of a full FIFO push out the oldest queued fills', () => {
+    const { gpu } = make();
+    fill(gpu, 0, 256, 1023, 256, 0xffffff); // long fill keeps the GPU busy
+    for (let k = 1; k <= 15; k++) {
+      fill(gpu, 32 * (k & 3), 32 * (k >> 2), 16, 16, 8 * k * 0x010101);
+      w0(gpu, 0);
+    }
+    expect(vramAt(gpu, 32, 4)).toBe(0x0421); // held by the front end
+    expect(vramAt(gpu, 64, 4)).toBe(0); // lost
+    expect(vramAt(gpu, 32 * 3, 32 * 3 + 4)).toBe(0x3def); // among the last 16 words
+  });
+
+  it('GP1(01h) drops the queued fills and stops the running one after its finished rows', () => {
+    const { gpu, sched } = make();
+    fill(gpu, 0, 256, 1023, 256, 0xffffff);
+    fill(gpu, 0, 0, 16, 16, 0x080808);
+    sched.now += 400;
+    gpu.write(GP1, 4, 0x01000000);
+    expect(vramAt(gpu, 4, 4)).toBe(0);
+    expect(vramAt(gpu, 4, 256)).toBe(0x7fff);
+    expect(vramAt(gpu, 4, 300)).toBe(0);
+  });
+});
+
+describe('GPU rasteriser vs Amidog psxtest_gpu model (OFFSET, AREA, BLOCK, TAG, INTERLACE)', () => {
+  const at = (g: Gpu, x: number, y: number) => g.vram[(y << 10) | x];
+  const full = (g: Gpu) => w0(g, 0xe3000000, 0xe40fffff, 0xe5000000);
+  // 4 bit texture page 4 (x 256), CLUT at (0, 254) with entry i = i + 1
+  const setupTex = (g: Gpu) => {
+    full(g);
+    w0(g, 0xa0000000, xy(0, 254), xy(16, 1));
+    for (let i = 0; i < 8; i++) w0(g, (((2 * i + 2) << 16) | (2 * i + 1)) >>> 0);
+    w0(g, 0xe1000404, 0x01000000);
+  };
+  const texFill = (g: Gpu, idx: number) => w0(g, 0x02000000 | (idx << 3), xy(256, 0), xy(64, 64)); // nibbles 1,0,0,0
+
+  it('textured primitives read through the texture cache until GP0(01h)', () => {
+    const { gpu } = make();
+    setupTex(gpu);
+    texFill(gpu, 1);
+    w0(gpu, 0x7d808080, xy(0, 0), 0x3f800000); // 16x16 raw textured rect, uv (0,0)
+    expect(at(gpu, 0, 0)).toBe(2); // index 1 -> CLUT 2
+    texFill(gpu, 2);
+    w0(gpu, 0x7d808080, xy(16, 0), 0x3f800000);
+    expect(at(gpu, 16, 0)).toBe(2); // still the cached texels
+    w0(gpu, 0x01000000, 0x7d808080, xy(32, 0), 0x3f800000);
+    expect(at(gpu, 32, 0)).toBe(3); // reloaded after the flush
+  });
+
+  it('a new texture page or a 4 bit <-> 8/15 bit switch invalidates the texture cache, 8 <-> 15 bit does not', () => {
+    const { gpu } = make();
+    setupTex(gpu);
+    texFill(gpu, 1);
+    w0(gpu, 0x7d808080, xy(0, 0), 0x3f800000);
+    texFill(gpu, 2);
+    w0(gpu, 0xe1000405, 0xe1000404, 0x7d808080, xy(16, 0), 0x3f800000);
+    expect(at(gpu, 16, 0)).toBe(3);
+    // 15 bit: cache 21f8-style raw texels, switch to 8 bit and back keeps them
+    w0(gpu, 0x01000000, 0xe1000504, 0x7d808080, xy(0, 32), 0x3f800000);
+    const before = at(gpu, 0, 32);
+    w0(gpu, 0x02000000 | (5 << 3), xy(256, 0), xy(64, 64));
+    w0(gpu, 0xe1000484, 0xe1000504, 0x7d808080, xy(16, 32), 0x3f800000);
+    expect(at(gpu, 16, 32)).toBe(before);
+    w0(gpu, 0xe1000404, 0xe1000504, 0x7d808080, xy(32, 32), 0x3f800000);
+    expect(at(gpu, 32, 32)).not.toBe(before);
+  });
+
+  it('8 bit textures use 64x32 texel cache blocks', () => {
+    const { gpu } = make();
+    setupTex(gpu);
+    w0(gpu, 0xe1000484);
+    texFill(gpu, 1);
+    // u 0..63 of row 0 cached, then overwritten texture: all of u 0..63 still hit (8 entries per row)
+    w0(gpu, 0x7c808080, xy(0, 0), 0x3f800000, xy(64, 1));
+    const first = at(gpu, 40, 0);
+    texFill(gpu, 2);
+    w0(gpu, 0x7c808080, xy(0, 1), 0x3f800000, xy(64, 1));
+    expect(at(gpu, 40, 1)).toBe(first);
+  });
+
+  it('rectangle position + drawing offset wraps at 11 bits, polygons keep the true extent', () => {
+    const { gpu } = make();
+    full(gpu);
+    w0(gpu, 0xe5000402); // x offset -1022
+    w0(gpu, 0x60ffffff, xy(0x420, 2), xy(128, 4)); // x -992 - 1022 = -2014 -> 34
+    expect(at(gpu, 34, 2)).toBe(0x7fff);
+    expect(at(gpu, 33, 2)).toBe(0);
+    expect(at(gpu, 161, 2)).toBe(0x7fff);
+    // triangle (290,10) (1265,10) (290,42): 975 wide, drawn up to the right edge of VRAM
+    w0(gpu, 0xe5000102, 0x20ffffff, xy(0x20, 10), xy(0x3ef, 10), xy(0x20, 42));
+    expect(at(gpu, 290, 11)).toBe(0x7fff);
+    expect(at(gpu, 1023, 11)).toBe(0x7fff);
+    // triangle entirely at x -2014..-1886 is drawn at 34..161 (coordinates modulo 2048)
+    w0(gpu, 0xe5000402, 0x20ffffff, xy(0x420, 50), xy(0x4a0, 50), xy(0x420, 80));
+    expect(at(gpu, 34, 51)).toBe(0x7fff);
+    expect(at(gpu, 33, 51)).toBe(0);
+  });
+
+  it('drawing area Y has 10 bits; rows wrap in the 512-line VRAM', () => {
+    const { gpu } = make();
+    full(gpu);
+    w0(gpu, 0xe5001000); // y offset 2
+    w0(gpu, 0x60ffffff, xy(2, 0x220), xy(32, 8)); // y 546 -> row 34
+    expect(at(gpu, 2, 34)).toBe(0x7fff);
+  });
+
+  it('480i with drawing to the displayed field off skips that field\'s lines (fill and primitives)', () => {
+    const { gpu } = make();
+    full(gpu);
+    gpu.write(GP1, 4, 0x08000024); // 480 lines, interlaced
+    w0(gpu, 0xe1000000, 0x02ffffff, xy(0, 0), xy(16, 4));
+    const rows = [0, 1, 2, 3].map((y) => at(gpu, 0, y));
+    expect(rows[0] === 0).not.toBe(rows[1] === 0);
+    expect(rows[0]).toBe(rows[2]);
+    w0(gpu, 0x60ffffff, xy(32, 0), xy(4, 4));
+    expect(at(gpu, 32, 0) === 0).toBe(rows[0] === 0);
+    w0(gpu, 0xe1000400, 0x02ffffff, xy(64, 0), xy(16, 4)); // drawing to the display area allowed
+    expect([0, 1, 2, 3].every((y) => at(gpu, 64, y) === 0x7fff)).toBe(true);
   });
 });

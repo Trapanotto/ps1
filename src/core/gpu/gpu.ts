@@ -29,6 +29,20 @@ const MODE_POLYLINE = 2;
 const VRAM_FIFO_SIZE = 16;
 const VRAM_FIFO_DRAIN = 1.25;
 
+/** VRAM rectangle of a CPU-written fill (before it was drawn), so that a fill the hardware loses or aborts can be undone. */
+interface FillRec {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  data: Uint16Array;
+  /** CPU cycle at which the fill starts and ends executing, and its cost per row. */
+  start: number;
+  end: number;
+  rowC: number;
+}
+
+
 function sx11(v: number): number {
   return (v << 21) >> 21;
 }
@@ -75,6 +89,14 @@ export class Gpu implements MmioDevice, DmaPort {
   private clutKey = -1;
   private clutCount = 0;
   private readonly clutCache = new Uint16Array(256);
+  /**
+   * Texture cache: 256 entries of 8 bytes (4 VRAM halfwords). Tag = VRAM halfword index of the entry
+   * (-1 = invalid). Flushed only by GP0(01h): VRAM writes behind it are not seen (Amidog psxtest_gpu BLOCK).
+   */
+  private readonly texTag = new Int32Array(256).fill(-1);
+  private readonly texData = new Uint16Array(1024);
+  /** Texture page (E1 bits 0-4) and cache layout (0x20: 8/15 bit textures) the texture cache holds (-1 = none). */
+  private texCachePage = -1;
 
   // ---- GPUSTAT / display state ----
   private irqFlag = false;
@@ -116,6 +138,13 @@ export class Gpu implements MmioDevice, DmaPort {
   private rdCol = 0;
   private rdRow = 0;
   private rdRemain = 0;
+  /** First word of the current VRAM->CPU transfer, the GPUREAD value before it, and its length in pixels. */
+  private rdFirst = 0;
+  private rdPrev = 0;
+  private rdTotal = 0;
+  /** GP0 words written while a VRAM->CPU transfer is active; they run once its last word has been read. */
+  private readonly rdQueue = new Uint32Array(16);
+  private rdQueued = 0;
 
   // polyline state
   private plGouraud = false;
@@ -139,6 +168,8 @@ export class Gpu implements MmioDevice, DmaPort {
   private readonly edgeBias = new Int32Array(3);
   private readonly copyLine = new Uint16Array(1024);
   private primTextured = false;
+  /** Parity of the lines the current command skips (see updateIlSkip), -1 = none. */
+  private ilSkip = -1;
   private primGouraud = false;
   private primSemi = false;
   private primRaw = false;
@@ -150,10 +181,20 @@ export class Gpu implements MmioDevice, DmaPort {
   /** CPU cycle at which the GPU finishes everything queued so far. */
   private busyUntil = 0;
   /** Start times (CPU cycles) and word counts of commands still waiting in the 16-word FIFO. */
-  private readonly fifoStart = new Float64Array(16);
-  private readonly fifoWords = new Int32Array(16);
+  private readonly fifoStart = new Float64Array(32);
+  private readonly fifoWords = new Int32Array(32);
+  private readonly fifoDur = new Float64Array(32);
+  private readonly fifoRec: (FillRec | null)[] = new Array(32).fill(null);
+  /** 1: a command that draws and cannot be undone (see pushOutTail). */
+  private readonly fifoDraw = new Uint8Array(32);
   private fifoHead = 0;
   private fifoCount = 0;
+  /** True while a word written by the CPU (not DMA) is processed. */
+  private cpuPath = false;
+  private curCmd = 0;
+  private curRec: FillRec | null = null;
+  /** The last fill that has started executing. */
+  private runRec: FillRec | null = null;
   /** FIFO level (words) of DMA-fed CPU->VRAM data at time vramFifoAt (see dmaWrite). */
   private vramFifo = 0;
   private vramFifoAt = 0;
@@ -241,6 +282,7 @@ export class Gpu implements MmioDevice, DmaPort {
     this.mode = MODE_CMD;
     this.bufPos = 0;
     this.rdActive = false;
+    this.rdQueued = 0;
     this.irqFlag = false;
     this.dmaDir = 0;
     this.displayDisabled = true;
@@ -266,6 +308,8 @@ export class Gpu implements MmioDevice, DmaPort {
     this.setE5(0);
     this.maskSet = this.maskCheck = false;
     this.maskOr = 0;
+    this.clutKey = -1; // the CLUT is reloaded by the next textured primitive (Amidog psxtest_gpu TAG)
+    this.plStale = 0;
   }
 
   // =====================================================================
@@ -281,8 +325,11 @@ export class Gpu implements MmioDevice, DmaPort {
   }
 
   write(addr: number, _size: number, value: number): void {
-    if ((addr & 4) === 0) this.gp0(value >>> 0);
-    else this.gp1(value >>> 0);
+    if ((addr & 4) === 0) {
+      this.cpuPath = true;
+      this.gp0(value >>> 0);
+      this.cpuPath = false;
+    } else this.gp1(value >>> 0);
   }
 
   dmaRead(): number {
@@ -312,21 +359,17 @@ export class Gpu implements MmioDevice, DmaPort {
   /** DREQ: earliest time the 16-word command FIFO has room for `words` more words. */
   dmaReadyAt(words: number): number {
     const now = this.sched.now;
-    if (this.mode === MODE_VRAM_WRITE) {
-      // Image data: room for the block in the CPU->VRAM FIFO (see dmaWrite).
-      const need = this.vramFifo - (VRAM_FIFO_SIZE - (words > VRAM_FIFO_SIZE ? VRAM_FIFO_SIZE : words));
-      const t = this.vramFifoAt + need * VRAM_FIFO_DRAIN;
-      return t < now ? now : t;
-    }
+    // Image data: DREQ is GPUSTAT.28, always set while image data is expected; a full FIFO loses words (see dmaWrite).
+    if (this.mode === MODE_VRAM_WRITE) return now;
     if (this.mode !== MODE_CMD) return now; // parameters of a running command
     let queued = 0;
     let t = now;
     const starts = this.fifoStart;
     const sizes = this.fifoWords;
-    for (let i = 0, h = this.fifoHead; i < this.fifoCount; i++, h = (h + 1) & 15) {
+    for (let i = 0, h = this.fifoHead; i < this.fifoCount; i++, h = (h + 1) & 31) {
       if (starts[h] > now) queued += sizes[h];
     }
-    for (let i = 0, h = this.fifoHead; i < this.fifoCount && queued + words > 16; i++, h = (h + 1) & 15) {
+    for (let i = 0, h = this.fifoHead; i < this.fifoCount && queued + words > 16; i++, h = (h + 1) & 31) {
       if (starts[h] > now) {
         queued -= sizes[h];
         t = starts[h];
@@ -339,13 +382,36 @@ export class Gpu implements MmioDevice, DmaPort {
     if (this.rdActive) {
       const vram = this.vram;
       const lo = vram[(((this.rdY + this.rdRow) & 511) << 10) | ((this.rdX + this.rdCol) & 1023)];
+      const first = this.rdRemain === this.rdTotal;
+      const last = this.rdRemain === 1;
       this.stepRead();
-      const hi = vram[(((this.rdY + this.rdRow) & 511) << 10) | ((this.rdX + this.rdCol) & 1023)];
-      this.stepRead();
-      if (this.rdRemain <= 0) this.rdActive = false;
-      this.gpuReadLatch = ((hi << 16) | lo) >>> 0;
+      // The odd last pixel of a transfer is paired with the VRAM pixel right after it in its row.
+      const hi = last
+        ? vram[(((this.rdY + this.rdRow - 1) & 511) << 10) | ((this.rdX + this.rdW) & 1023)]
+        : vram[(((this.rdY + this.rdRow) & 511) << 10) | ((this.rdX + this.rdCol) & 1023)];
+      if (!last) this.stepRead();
+      const w = ((hi << 16) | lo) >>> 0;
+      if (first) this.rdFirst = w;
+      if (this.rdRemain <= 0) {
+        this.rdActive = false;
+        // Amidog test_fifo_read: after the last word GPUREAD returns the first word of a multi-word
+        // transfer, and keeps the value it had before a one-word transfer.
+        this.gpuReadLatch = this.rdTotal > 2 ? this.rdFirst : this.rdPrev;
+        this.drainRdQueue();
+      } else this.gpuReadLatch = w;
+      return w;
     }
     return this.gpuReadLatch;
+  }
+
+  private drainRdQueue(): void {
+    const q = this.rdQueue;
+    let i = 0;
+    while (i < this.rdQueued && !this.rdActive) this.gp0(q[i++]);
+    // A queued VRAM->CPU command that started again: the words behind it wait for its end.
+    let n = 0;
+    for (; i < this.rdQueued; i++) q[n++] = q[i];
+    this.rdQueued = n;
   }
 
   private stepRead(): void {
@@ -427,6 +493,7 @@ export class Gpu implements MmioDevice, DmaPort {
     const p = w & 0xffffff;
     switch (cmd & 0x3f) {
       case 0x00:
+        this.abortQueued();
         this.gp1Reset();
         this.isPal = false;
         this.applyMode();
@@ -438,7 +505,10 @@ export class Gpu implements MmioDevice, DmaPort {
         this.mode = MODE_CMD;
         this.bufPos = 0;
         this.rdActive = false;
+        this.rdQueued = 0;
+        this.abortQueued();
         this.fifoCount = 0;
+        this.plStale = 0; // see polylineWord (Amidog psxtest_gpu INTERLACE)
         break;
       case 0x02:
         this.irqFlag = false;
@@ -657,6 +727,12 @@ export class Gpu implements MmioDevice, DmaPort {
   // =====================================================================
 
   private gp0(w: number): void {
+    if (this.rdActive) {
+      // Amidog psxtest_gpu FIFO/FULL: a fill sent while read data is pending does not change that data;
+      // it runs afterwards (a second read shows it).
+      if (this.rdQueued < 16) this.rdQueue[this.rdQueued++] = w;
+      return;
+    }
     if (this.mode === MODE_VRAM_WRITE) {
       this.writeVramWord(w);
       return;
@@ -688,6 +764,9 @@ export class Gpu implements MmioDevice, DmaPort {
     this.pixAcc = 0;
     this.rowAcc = 0;
     this.extraTicks = 0;
+    this.curCmd = cmd;
+    this.curRec = cmd === 0x02 && this.cpuPath ? this.snapFill() : null;
+    this.updateIlSkip();
     this.executeInner();
     this.submit(this.lenTable[cmd], this.commandTicks(cmd));
   }
@@ -714,32 +793,159 @@ export class Gpu implements MmioDevice, DmaPort {
    * while the 16-word command FIFO is full.
    */
   private submit(words: number, ticks: number): void {
-    if (ticks <= 0) return;
+    const cmd = this.curCmd;
+    const rec = this.curRec;
+    this.curRec = null;
+    const cpu = this.cpuPath;
     const sched = this.sched;
     let now = sched.now;
-    // Commands that have started executing have left the FIFO.
-    while (this.fifoCount > 0 && this.fifoStart[this.fifoHead] <= now) {
-      this.fifoHead = (this.fifoHead + 1) & 15;
-      this.fifoCount--;
-    }
-    let queued = 0;
-    for (let i = 0, h = this.fifoHead; i < this.fifoCount; i++, h = (h + 1) & 15) queued += this.fifoWords[h];
-    while (queued + words > 16 && this.fifoCount > 0) {
+    if (ticks <= 0) {
+      if (!cpu || (cmd >= 0xa0 && cmd < 0xe0)) return;
+      // A state word (or NOP) written by the CPU: it only takes a FIFO slot when it has to wait behind a
+      // running or queued command; a NOP in front of the queue is discarded.
+      this.popStarted(now);
+      if (this.fifoCount === 0 && (cmd === 0 || (cmd >= 3 && cmd < 0x1f) || this.busyUntil <= now)) return;
+    } else this.popStarted(now);
+    for (;;) {
+      // The command the GPU front end is holding (a fill or state word waiting for the running command) is not
+      // part of the 16 words of the FIFO.
+      const ex = cpu && this.fifoCount > 0 && this.simpleEntry(this.fifoHead);
+      let queued = 0;
+      for (let i = ex ? 1 : 0, h = (this.fifoHead + i) & 31; i < this.fifoCount; i++, h = (h + 1) & 31) queued += this.fifoWords[h];
+      if (queued + words <= 16 || this.fifoCount === 0) break;
+      // Amidog psxtest_gpu FIFO/OVERFLOW: words written to a full FIFO push out the oldest ones.
+      if (ex && this.fifoCount > 1 && this.simpleEntry((this.fifoHead + 1) & 31)) {
+        this.dropEntry((this.fifoHead + 1) & 31);
+        continue;
+      }
       const t = this.fifoStart[this.fifoHead];
       if (t > now) now = t;
-      queued -= this.fifoWords[this.fifoHead];
-      this.fifoHead = (this.fifoHead + 1) & 15;
+      this.fifoRec[this.fifoHead] = null;
+      this.fifoHead = (this.fifoHead + 1) & 31;
       this.fifoCount--;
     }
     if (now > sched.now) sched.now = now;
     const start = this.busyUntil > now ? this.busyUntil : now;
-    this.busyUntil = start + (ticks * 7) / 11;
-    if (this.fifoCount < 16) {
-      const slot = (this.fifoHead + this.fifoCount) & 15;
+    const dur = (ticks * 7) / 11;
+    this.busyUntil = start + dur;
+    if (rec) {
+      rec.start = start;
+      rec.end = start + dur;
+      rec.rowC = rec.h > 0 ? (dur - (46 * 7) / 11) / rec.h : 0;
+    }
+    if (this.fifoCount < 32) {
+      const slot = (this.fifoHead + this.fifoCount) & 31;
       this.fifoStart[slot] = start;
       this.fifoWords[slot] = words;
+      this.fifoDur[slot] = dur;
+      this.fifoRec[slot] = rec;
+      this.fifoDraw[slot] = ticks > 0 && !rec ? 1 : 0;
       this.fifoCount++;
     }
+  }
+
+  /** Commands that have started executing have left the FIFO. */
+  private popStarted(now: number): void {
+    while (this.fifoCount > 0 && this.fifoStart[this.fifoHead] <= now) {
+      const r = this.fifoRec[this.fifoHead];
+      if (r) this.runRec = r;
+      this.fifoRec[this.fifoHead] = null;
+      this.fifoHead = (this.fifoHead + 1) & 31;
+      this.fifoCount--;
+    }
+  }
+
+  /** A queued entry that can be lost without leaving a drawing behind that cannot be undone. */
+  private simpleEntry(i: number): boolean {
+    return this.fifoDraw[i] === 0;
+  }
+
+  /** Removes a queued entry that never reaches the GPU: undoes its fill and moves the later ones forward. */
+  private dropEntry(i: number): void {
+    const rec = this.fifoRec[i];
+    if (rec) this.undoFill(rec, 0);
+    let from = (i - this.fifoHead) & 31;
+    for (let k = from; k + 1 < this.fifoCount; k++) {
+      const d = (this.fifoHead + k) & 31;
+      const n = (d + 1) & 31;
+      this.fifoWords[d] = this.fifoWords[n];
+      this.fifoDur[d] = this.fifoDur[n];
+      this.fifoRec[d] = this.fifoRec[n];
+      this.fifoDraw[d] = this.fifoDraw[n];
+    }
+    this.fifoCount--;
+    let t = this.fifoStart[this.fifoHead];
+    for (let k = 0; k < this.fifoCount; k++) {
+      const d = (this.fifoHead + k) & 31;
+      this.fifoStart[d] = t;
+      const r = this.fifoRec[d];
+      if (r) {
+        r.start = t;
+        r.end = t + this.fifoDur[d];
+      }
+      t += this.fifoDur[d];
+    }
+    this.busyUntil = t;
+  }
+
+  /**
+   * 480-line interlace with drawing to the displayed area off (E1 bit 10 = 0): fill and the rasteriser skip
+   * the lines of the field being displayed (Amidog psxtest_gpu INTERLACE). ilSkip = parity of the skipped
+   * lines, -1 = none.
+   */
+  private updateIlSkip(): void {
+    if (this.interlace && this.vres480 && (this.e1 & 0x400) === 0) {
+      this.advance();
+      this.ilSkip = (this.field ^ 1 ^ this.dispY) & 1; // parity relative to the display start
+    } else this.ilSkip = -1;
+  }
+
+  private snapFill(): FillRec | null {
+    const buf = this.buf;
+    const x = buf[1] & 0x3f0;
+    const y = (buf[1] >> 16) & 0x1ff;
+    const w = (((buf[2] & 0x3ff) + 0xf) & ~0xf) | 0;
+    const h = (buf[2] >> 16) & 0x1ff;
+    if (w === 0 || h === 0) return null;
+    const data = new Uint16Array(w * h);
+    const vram = this.vram;
+    for (let j = 0; j < h; j++) {
+      const row = ((y + j) & 511) << 10;
+      for (let i = 0; i < w; i++) data[j * w + i] = vram[row | ((x + i) & 1023)];
+    }
+    return { x, y, w, h, data, start: 0, end: 0, rowC: 0 };
+  }
+
+  /** Puts back the rows from `row` on of a fill. */
+  private undoFill(r: FillRec, row: number): void {
+    const vram = this.vram;
+    for (let j = row; j < r.h; j++) {
+      const base = ((r.y + j) & 511) << 10;
+      for (let i = 0; i < r.w; i++) vram[base | ((r.x + i) & 1023)] = r.data[j * r.w + i];
+    }
+  }
+
+  /**
+   * GP1(00h/01h): commands still waiting in the FIFO never run, and a running fill stops after the rows it
+   * has finished (Amidog psxtest_gpu FIFO/OVERFLOW).
+   */
+  private abortQueued(): void {
+    const now = this.sched.now;
+    this.popStarted(now);
+    for (let k = 0; k < this.fifoCount; k++) {
+      const r = this.fifoRec[(this.fifoHead + k) & 31];
+      if (r) this.undoFill(r, 0);
+    }
+    if (this.fifoCount > 0) this.busyUntil = Math.min(this.busyUntil, this.fifoStart[this.fifoHead]);
+    const run = this.runRec;
+    if (run && run.end > now && run.start <= now) {
+      const done = run.rowC > 0 ? Math.floor((now - run.start - (46 * 7) / 11) / run.rowC) : 0;
+      this.undoFill(run, done < 0 ? 0 : done);
+      this.busyUntil = Math.min(this.busyUntil, now);
+    }
+    this.runRec = null;
+    for (let k = 0; k < 32; k++) this.fifoRec[k] = null;
+    this.fifoCount = 0;
   }
 
   private executeInner(): void {
@@ -748,7 +954,10 @@ export class Gpu implements MmioDevice, DmaPort {
     const cmd = w0 >>> 24;
     if (cmd < 0x20) {
       if (cmd === 0x02) this.cmdFill();
-      else if (cmd === 0x01) this.clutKey = -1;
+      else if (cmd === 0x01) {
+        this.clutKey = -1;
+        this.texTag.fill(-1);
+      }
       else if (cmd === 0x1f) {
         if (!this.irqFlag) {
           this.irqFlag = true;
@@ -808,6 +1017,14 @@ export class Gpu implements MmioDevice, DmaPort {
     this.semiMode = (v >> 5) & 3;
     const d = (v >> 7) & 3;
     this.texDepth = d === 3 ? 2 : d;
+    // A new texture page invalidates the texture cache, and so does switching between its two layouts:
+    // 8 and 15 bit textures share one (blocks of 32 halfwords x 32 rows), 4 bit textures use another
+    // (16 x 64). 8 <-> 15 bit alone keeps it (Amidog psxtest_gpu TAG).
+    const layout = (v & 0x1f) | (d === 0 ? 0 : 0x20);
+    if (layout !== this.texCachePage) {
+      this.texCachePage = layout;
+      this.texTag.fill(-1);
+    }
     this.ditherEnable = (v & 0x200) !== 0;
     this.flipX = (v & 0x1000) !== 0;
     this.flipY = (v & 0x2000) !== 0;
@@ -827,14 +1044,14 @@ export class Gpu implements MmioDevice, DmaPort {
 
   private setE3(w: number): void {
     this.clipX1 = w & 0x3ff;
-    this.clipY1 = (w >> 10) & 0x1ff;
+    this.clipY1 = (w >> 10) & 0x3ff; // v2 GPU (GP1(10h) 7 = 2): 10-bit Y, rows wrap in the 512-line VRAM (see plot)
     this.e3 = w & 0xfffff;
   }
 
   private setE4(w: number): void {
     this.e4 = w & 0xfffff;
-    this.clipX2 = Math.min(w & 0x3ff, 1023);
-    this.clipY2 = Math.min((w >> 10) & 0x3ff, 511);
+    this.clipX2 = w & 0x3ff;
+    this.clipY2 = (w >> 10) & 0x3ff;
   }
 
   private setE5(w: number): void {
@@ -856,6 +1073,7 @@ export class Gpu implements MmioDevice, DmaPort {
     this.extraTicks = 46 + h * (w / 8 + 0.525);
     const vram = this.vram;
     for (let j = 0; j < h; j++) {
+      if (((y + j) & 1) === this.ilSkip) continue;
       const row = ((y + j) & 511) << 10;
       if (x + w <= 1024) {
         vram.fill(val, row + x, row + x + w);
@@ -931,6 +1149,8 @@ export class Gpu implements MmioDevice, DmaPort {
     this.rdCol = 0;
     this.rdRow = 0;
     this.rdRemain = w * h;
+    this.rdTotal = w * h;
+    this.rdPrev = this.gpuReadLatch;
     this.rdActive = true;
   }
 
@@ -952,8 +1172,9 @@ export class Gpu implements MmioDevice, DmaPort {
     for (let i = 0; i < nv; i++) {
       const col = i > 0 && gouraud ? buf[p++] : c0;
       const xy = buf[p++];
-      this.px[i] = sx11(xy & 0x7ff) + ox;
-      this.py[i] = sx11((xy >> 16) & 0x7ff) + oy;
+      // Polygon vertices + drawing offset do not wrap (Amidog psxtest_gpu OFFSET); rectangles do.
+      this.px[i] = sx11(xy) + ox;
+      this.py[i] = sx11(xy >> 16) + oy;
       this.pr[i] = col & 0xff;
       this.pg[i] = (col >> 8) & 0xff;
       this.pb[i] = (col >> 16) & 0xff;
@@ -995,10 +1216,10 @@ export class Gpu implements MmioDevice, DmaPort {
     let y2 = py[c];
     let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
     if (area === 0) return;
-    const minX = Math.min(x0, x1, x2);
-    const maxX = Math.max(x0, x1, x2);
-    const minY = Math.min(y0, y1, y2);
-    const maxY = Math.max(y0, y1, y2);
+    let minX = Math.min(x0, x1, x2);
+    let maxX = Math.max(x0, x1, x2);
+    let minY = Math.min(y0, y1, y2);
+    let maxY = Math.max(y0, y1, y2);
     if (maxX - minX > 1023 || maxY - minY > 511) return;
     if (area < 0) {
       const t = b;
@@ -1010,10 +1231,27 @@ export class Gpu implements MmioDevice, DmaPort {
       y2 = py[c];
       area = -area;
     }
-    const yStart = Math.max(minY, this.clipY1);
-    const yEnd = Math.min(maxY, this.clipY2);
     const cx1 = this.clipX1;
     const cx2 = this.clipX2;
+    // Pixel coordinates are compared with the drawing area modulo 2048 (Amidog psxtest_gpu OFFSET: vertex +
+    // offset is not wrapped, so the size limit sees the true extent). A primitive (<= 1023 x 511) can only
+    // meet the area in one 2048 period: move it there.
+    const sx = maxX < cx1 ? 2048 : minX > cx2 ? -2048 : 0;
+    const sy = maxY < this.clipY1 ? 2048 : minY > this.clipY2 ? -2048 : 0;
+    if (sx !== 0 || sy !== 0) {
+      x0 += sx;
+      x1 += sx;
+      x2 += sx;
+      minX += sx;
+      maxX += sx;
+      y0 += sy;
+      y1 += sy;
+      y2 += sy;
+      minY += sy;
+      maxY += sy;
+    }
+    const yStart = Math.max(minY, this.clipY1);
+    const yEnd = Math.min(maxY, this.clipY2);
     if (yStart > yEnd || Math.max(minX, cx1) > Math.min(maxX, cx2)) return;
 
     // edges v0->v1, v1->v2, v2->v0
@@ -1042,11 +1280,14 @@ export class Gpu implements MmioDevice, DmaPort {
     const raw = this.primRaw;
 
     // Attribute interpolation: 12.12 fixed point like the hardware (24 fractional bits, wrapping
-    // 32-bit accumulators). Plane equations are evaluated relative to the first vertex.
-    const ia = a, ib = b, ic = c;
-    const ax = px[ia], ay = py[ia];
-    const bx = px[ib], by = py[ib];
-    const cxx = px[ic], cyy = py[ic];
+    // 32-bit accumulators). Plane equations are evaluated relative to the leftmost ("core") vertex, the
+    // first one of a, b, c with the minimum x (Amidog psxtest_gpu BLOCK: rounding at exact texel boundaries).
+    const ia = x0 === minX ? a : x1 === minX ? b : c;
+    const ib = ia === a ? b : a;
+    const ic = ia === c ? b : c;
+    const ax = px[ia] + sx, ay = py[ia] + sy;
+    const bx = px[ib] + sx, by = py[ib] + sy;
+    const cxx = px[ic] + sx, cyy = py[ic] + sy;
     const denom = (bx - ax) * (cyy - by) - (cxx - bx) * (by - ay);
     const bsx = bx - ax, bsy = by - ay, csx = cxx - bx, csy = cyy - by;
     let u = 0, v = 0, dudx = 0, dudy = 0, dvdx = 0, dvdy = 0, u00 = 0, v00 = 0;
@@ -1080,7 +1321,14 @@ export class Gpu implements MmioDevice, DmaPort {
     const baseSemi = this.primSemi;
     const flatR = this.flatR, flatG = this.flatG, flatB = this.flatB;
 
-    for (let y = yStart; y <= yEnd; y++) {
+    // Row order (only visible through the texture cache, Amidog psxtest_gpu BLOCK/TAG): rasterisation
+    // starts at the row of the leftmost vertex; rows above it are drawn upwards, then the rest downwards.
+    const coreY = x0 === minX ? y0 : x1 === minX ? y1 : y2;
+    for (let pass = 0; pass < 2; pass++) {
+    const up = pass === 0;
+    const yFrom = up ? (coreY - 1 < yEnd ? coreY - 1 : yEnd) : coreY > yStart ? coreY : yStart;
+    const yTo = up ? yStart - 1 : yEnd + 1;
+    for (let y = yFrom; up ? y > yTo : y < yTo; y += up ? -1 : 1) {
       let xl = cx1;
       let xr = cx2;
       for (let e = 0; e < 3; e++) {
@@ -1149,6 +1397,7 @@ export class Gpu implements MmioDevice, DmaPort {
         }
       }
     }
+    }
   }
 
   /**
@@ -1158,7 +1407,7 @@ export class Gpu implements MmioDevice, DmaPort {
   private updateClut(): void {
     const d = this.texDepth;
     if (d === 2) return;
-    const key = this.clutAttr;
+    const key = this.clutAttr & 0x7fff; // bit 15 is not part of the CLUT address (Amidog psxtest_gpu TAG)
     const n = d === 0 ? 16 : 256;
     if (key === this.clutKey && n <= this.clutCount) return;
     this.clutKey = key;
@@ -1174,22 +1423,39 @@ export class Gpu implements MmioDevice, DmaPort {
   private fetchTexel(u: number, v: number): number {
     u = (u & 0xff & this.twAndU) | this.twOrU;
     v = (v & 0xff & this.twAndV) | this.twOrV;
-    const vram = this.vram;
     const row = ((this.texBaseY + v) & 511) << 10;
     switch (this.texDepth) {
       case 0: {
-        const w = vram[row | ((this.texBaseX + (u >> 2)) & 1023)];
-        const idx = (w >> ((u & 3) << 2)) & 15;
-        return this.clutCache[idx];
+        // 64x64 texel blocks, entry = 16 texels of one row
+        const w = this.texWord(row, u >> 2, ((v & 63) << 2) | ((u >> 4) & 3));
+        return this.clutCache[(w >> ((u & 3) << 2)) & 15];
       }
       case 1: {
-        const w = vram[row | ((this.texBaseX + (u >> 1)) & 1023)];
-        const idx = (w >> ((u & 1) << 3)) & 255;
-        return this.clutCache[idx];
+        // 64x32 texel blocks (u x v), entry = 8 texels
+        const w = this.texWord(row, u >> 1, ((v & 31) << 3) | ((u >> 3) & 7));
+        return this.clutCache[(w >> ((u & 1) << 3)) & 255];
       }
       default:
-        return vram[row | ((this.texBaseX + u) & 1023)];
+        // 32x32 texel blocks, entry = 4 texels
+        return this.texWord(row, u, ((v & 31) << 3) | ((u >> 2) & 7));
     }
+  }
+
+  /** VRAM halfword `hx` (relative to the texture page x) of row `row` through texture cache entry `e`. */
+  private texWord(row: number, hx: number, e: number): number {
+    const x = (this.texBaseX + hx) & 1023;
+    const addr = row | (x & ~3);
+    if (this.texTag[e] !== addr) {
+      this.texTag[e] = addr;
+      const vram = this.vram;
+      const d = this.texData;
+      const o = e << 2;
+      d[o] = vram[addr];
+      d[o + 1] = vram[addr + 1];
+      d[o + 2] = vram[addr + 2];
+      d[o + 3] = vram[addr + 3];
+    }
+    return this.texData[(e << 2) | (x & 3)];
   }
 
   /**
@@ -1198,7 +1464,8 @@ export class Gpu implements MmioDevice, DmaPort {
    */
   private plot(x: number, y: number, r: number, g: number, b: number, semi: boolean, m = 0): void {
     const vram = this.vram;
-    const i = (y << 10) | x;
+    if ((y & 1) === this.ilSkip) return;
+    const i = ((y & 511) << 10) | x;
     const d = vram[i];
     if (this.maskCheck && d & 0x8000) return;
     if (this.ditherNow) {
@@ -1268,8 +1535,8 @@ export class Gpu implements MmioDevice, DmaPort {
     const cg = (c >> 8) & 0xff;
     const cb = (c >> 16) & 0xff;
     const xy = buf[1];
-    const x = sx11(xy & 0x7ff) + this.offX;
-    const y = sx11((xy >> 16) & 0x7ff) + this.offY;
+    const x = sx11(xy + this.offX);
+    const y = sx11((xy >> 16) + this.offY);
     let p = 2;
     let u0 = 0;
     let v0 = 0;
@@ -1344,10 +1611,10 @@ export class Gpu implements MmioDevice, DmaPort {
     const v0 = buf[p++];
     const c1 = gouraud ? buf[p++] & 0xffffff : c0;
     const v1 = buf[p++];
-    const x0 = sx11(v0 & 0x7ff) + this.offX;
-    const y0 = sx11((v0 >> 16) & 0x7ff) + this.offY;
-    const x1 = sx11(v1 & 0x7ff) + this.offX;
-    const y1 = sx11((v1 >> 16) & 0x7ff) + this.offY;
+    const x0 = sx11(v0) + this.offX;
+    const y0 = sx11(v0 >> 16) + this.offY;
+    const x1 = sx11(v1) + this.offX;
+    const y1 = sx11(v1 >> 16) + this.offY;
     this.ditherNow = this.ditherEnable;
     this.drawLine(x0, y0, c0, x1, y1, c1, semi);
     if (poly) {
@@ -1369,18 +1636,20 @@ export class Gpu implements MmioDevice, DmaPort {
     }
     if (this.plGouraud && !this.plHaveColor) {
       // Observed on hardware (gpu/lines): an all-zero colour word does not load the colour
-      // latch; the latch still holds the last vertex word of a flat poly-line.
+      // latch; the latch still holds the last vertex word of a flat poly-line. GP1(00h)/GP1(01h) clear it
+      // (Amidog psxtest_gpu INTERLACE expects black after resets; assumption, fits both observations).
       this.plCol = (w & 0xffffff) !== 0 ? w & 0xffffff : this.plStale;
       this.plHaveColor = true;
       return;
     }
     if (!this.plGouraud) this.plStale = w & 0xffffff;
     this.plHaveColor = false;
-    const x = sx11(w & 0x7ff) + this.offX;
-    const y = sx11((w >> 16) & 0x7ff) + this.offY;
+    const x = sx11(w) + this.offX;
+    const y = sx11(w >> 16) + this.offY;
     this.ditherNow = this.ditherEnable;
     const c1 = this.plGouraud ? this.plCol : this.plPrevCol;
     this.pixAcc = 0;
+    this.updateIlSkip();
     this.drawLine(this.plX, this.plY, this.plPrevCol, x, y, c1, this.plSemi);
     this.submit(2, 46 + this.pixAcc * (this.plSemi ? 1.4 : 1));
     this.plX = x;
@@ -1394,6 +1663,13 @@ export class Gpu implements MmioDevice, DmaPort {
     const adx = Math.abs(dx);
     const ady = Math.abs(dy);
     if (adx > 1023 || ady > 511) return;
+    // Drawing area compared modulo 2048, as for polygons (see drawTriangle).
+    const sx = (x0 > x1 ? x0 : x1) < this.clipX1 ? 2048 : (x0 < x1 ? x0 : x1) > this.clipX2 ? -2048 : 0;
+    const sy = (y0 > y1 ? y0 : y1) < this.clipY1 ? 2048 : (y0 < y1 ? y0 : y1) > this.clipY2 ? -2048 : 0;
+    x0 += sx;
+    x1 += sx;
+    y0 += sy;
+    y1 += sy;
     // Hardware draws left to right.
     if (dx < 0) {
       let t = x0;

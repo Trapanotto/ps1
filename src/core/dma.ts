@@ -48,9 +48,14 @@
  *    bus grant to its next read, a CPU read that waited for a window gets the bus 1 clk after
  *    the release, and a CPU request in the cycle the DMA wants the bus back goes first. Our
  *    CPU runs that loop in 8 clks (lw of a DMA register 3 + 5 instructions), and with 8 no
- *    arbitration rule produces the pattern, so it is left unmodelled (CPU / bus side: the
- *    load-use latency of an I/O read). Not explained either: hardware dmaWindow 1 with
- *    cpuWindow >= 64 is 0.9 clk per window shorter than with cpuWindow 32.
+ *    arbitration rule produces the pattern, so it is left unmodelled. An extra latency of
+ *    I/O loads is ruled out (tools/bus-iolat-exp.ts): as plain load cost it breaks
+ *    cpu/access-time (DMAC_CTRL 3.1 clks), as a load-use interlock it changes ps1-tests timers
+ *    "1000 cycles delay" from 1011 (= hardware) to 1013 and the sync-mode sample step from 123
+ *    (= hardware) to 127; that same model also predicts +0.94 per window for dmaWindow 1 /
+ *    cpuWindow 64 and 128, where hardware has +0.04. Not explained either: hardware dmaWindow 1
+ *    with cpuWindow >= 64 is 0.9 clk per window shorter than with cpuWindow 32, although the
+ *    capped windows are identical.
  *  - linked list: 1 clk per header and LIST_HOLD (below).
  *
  * Device DREQ is treated as always ready, so sync mode 0 starts without the start/trigger
