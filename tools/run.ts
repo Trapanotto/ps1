@@ -1,7 +1,7 @@
 /**
  * Headless runner for debugging: npx vite-node tools/run.ts -- <bios> [disc.cue|bin ...] [--frames N] [--png out.png] [--cd] [--trace-every N]
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import { Psx } from '../src/core/psx';
@@ -38,6 +38,12 @@ if (files.length > 1) {
         const p = join(dirname(f), m[1]);
         list.push({ name: m[1], data: new Uint8Array(readFileSync(p)) });
       }
+    }
+  }
+  for (const f of files.slice(1)) {
+    for (const ext of ['.sbi', '.lsd']) {
+      const p = f.replace(/\.cue$/i, ext);
+      if (p !== f && existsSync(p)) list.push({ name: basename(p), data: new Uint8Array(readFileSync(p)) });
     }
   }
   psx.insertDisc(loadDisc(list));

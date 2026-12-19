@@ -1,6 +1,13 @@
 {
   "timer-dump/timer-dump": "needs a console modified with TCLK0 wired to SIO RTS",
-  "gpu/transparency/transparency": "reference VRAM appears to come from an older build of the test (area outside the test image differs)",
+  "gpu/transparency/transparency": "test image (320x240) matches exactly; the rest of VRAM is white in the reference and black here (different initial fill)",
   "mdec/movie/movie-15bit": "reference is one frame of a running movie; not comparable pixel-exactly",
-  "mdec/movie/movie-24bit": "reference is one frame of a running movie; not comparable pixel-exactly"
+  "mdec/movie/movie-24bit": "reference is one frame of a running movie; not comparable pixel-exactly",
+  "cdrom/disc-swap/disc-swap": "reference log is from another build of the test (prints 'Disc inserted?', this exe prints 'Disc detected')",
+  "cdrom/getloc/getloc": "this exe reads 7 of the 8 GetlocP response bytes, the reference build read 8; with 8 bytes read all 44 lines match",
+  "cdrom/timing/timing": "lines contain min/max of mechanical drive jitter; mean controller delays are fitted",
+  "mdec/4bit/4bit": "log: this exe is a newer build (blockSize 0x20, different stack address) than the reference log",
+  "mdec/8bit/8bit": "log: this exe is a newer build (blockSize 0x20, different stack address) than the reference log",
+  "mdec/step-by-step-log/step-by-step-log": "remaining lines are addresses that depend on the build of the test",
+  "timers/timers": "reference log is from another build of timers.exe (different code addresses and sections); phases depend on code placement"
 }

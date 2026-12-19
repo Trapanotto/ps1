@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { loadDisc, lbaToMsf, msfToLba, toBcd, fromBcd } from '../src/core/disc';
+import { loadDisc, parseSubQFile, lbaToMsf, msfToLba, toBcd, fromBcd } from '../src/core/disc';
 import type { Disc } from '../src/core/types';
 
 const RAW = 2352;
@@ -222,5 +222,29 @@ describe('readSector range handling', () => {
       expect(out.every((v) => v === 0)).toBe(true);
     }
     expect(readRaw(disc, 2).ok).toBe(true);
+  });
+});
+
+describe('subchannel files', () => {
+  const sbi = new Uint8Array([0x53, 0x42, 0x49, 0, 0x03, 0x08, 0x05, 1, ...new Array(10).fill(0xff), 0x03, 0x09, 0x56, 1, ...new Array(10).fill(0)]);
+
+  it('lists the sectors of an .sbi file', () => {
+    expect([...parseSubQFile('game.sbi', sbi)]).toEqual([msfToLba(3, 8, 5), msfToLba(3, 9, 56)]);
+  });
+
+  it('lists the sectors of an .lsd file', () => {
+    const lsd = new Uint8Array([0x03, 0x08, 0x05, ...new Array(12).fill(0xff)]);
+    expect([...parseSubQFile('game.lsd', lsd)]).toEqual([msfToLba(3, 8, 5)]);
+  });
+
+  it('rejects a file that is not SBI', () => {
+    expect(() => parseSubQFile('game.sbi', new Uint8Array([1, 2, 3, 4, 5]))).toThrow();
+  });
+
+  it('attaches the list to the disc and keeps the image loadable', () => {
+    const disc = loadDisc([{ name: 'game.bin', data: makeBin(4) }, { name: 'game.sbi', data: sbi }]);
+    expect(disc.badSubQ?.has(msfToLba(3, 8, 5))).toBe(true);
+    expect(readRaw(disc, 0).ok).toBe(true);
+    expect(loadDisc([{ name: 'game.bin', data: makeBin(4) }]).badSubQ).toBeUndefined();
   });
 });

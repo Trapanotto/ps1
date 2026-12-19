@@ -12,6 +12,9 @@ const seconds = Number(arg('--seconds', '170'));
 const profile = arg('--profile', ''); // writes a CPU profile of the worker
 const url = arg('--url', 'http://localhost:5173/');
 const png = arg('--png', 'out/ui.png');
+const discArg = arg('--disc', 'Gran Turismo (USA) (v1.1).cue,Gran Turismo (USA) (v1.1).bin'); // comma separated; add the .sbi for LibCrypt games
+const pal = process.argv.includes('--pal'); // prints the canvas size for the PAL check
+const ff9 = process.argv.includes('--ff9'); // Final Fantasy IX intro instead of the Gran Turismo race
 const exe = arg('--browser', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe');
 const dir = mkdtempSync(join(tmpdir(), 'ps1-ui-'));
 const child = spawn(exe, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-features=CalculateNativeWinOcclusion', '--mute-audio', '--autoplay-policy=no-user-gesture-required', '--window-size=1000,900', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -51,13 +54,13 @@ try {
   const until = async (what) => { for (let k = 0; k < 300; k++) { if ((await text('#message')).startsWith(what)) return; await sleep(100); } throw new Error('timeout: ' + what + ' / ' + (await text('#message'))); };
   await choose('#file-bios', [resolve('SCPH1001.BIN')]);
   await until('BIOS geladen');
-  await choose('#file-disc', ['Gran Turismo (USA) (v1.1).cue', 'Gran Turismo (USA) (v1.1).bin'].map((f) => resolve(f)));
+  await choose('#file-disc', discArg.split(',').map((f) => resolve(f)));
   await until('Disc geladen');
   console.log(await text('#message'));
   // Reads the canvas itself: a page screenshot can wait a long time for a frame in a headless window.
   const shot = async (file) => { const t = Date.now(); writeFileSync(file, Buffer.from((await run(`document.getElementById('display').toDataURL('image/png')`)).split(',')[1], 'base64')); if (Date.now() - t > 2000) console.log('slow screenshot: ' + (Date.now() - t) + ' ms'); };
   const report = async (label) => console.log(label + await run(`(() => { const s = window.stats.splice(0); if (!s.length) return 'no stats'; const f = (k) => s.map((x) => x[k]); const avg = (k) => f(k).reduce((a, b) => a + b, 0) / s.length;
-    return 'speed ' + avg('speed').toFixed(1) + ' % (min ' + Math.min(...f('speed')).toFixed(0) + '), load ' + avg('load').toFixed(0) + ' %, worst frame ' + Math.max(...f('worstMs')).toFixed(0) + ' ms, audio ' + Math.min(...f('audioMin')) + '..' + Math.max(...f('audioMax')) + ', underruns ' + f('underruns').reduce((a, b) => a + b, 0); })()`));
+    return 'fps ' + avg('fps').toFixed(2) + ', status "' + document.getElementById('stats').textContent + '", speed ' + avg('speed').toFixed(1) + ' % (min ' + Math.min(...f('speed')).toFixed(0) + '), load ' + avg('load').toFixed(0) + ' %, worst frame ' + Math.max(...f('worstMs')).toFixed(0) + ' ms, audio ' + Math.min(...f('audioMin')) + '..' + Math.max(...f('audioMax')) + ', underruns ' + f('underruns').reduce((a, b) => a + b, 0); })()`));
   const keyEv = (type, key) => send('Input.dispatchKeyEvent', { type, key });
   if (profile) {
     await sleep(Number(arg('--profile-at', '20')) * 1000);
@@ -86,8 +89,12 @@ try {
   await run('stats.length = 0');
   // Tap Cross/Start through the menus, then hold Cross (accelerate).
   for (let s = 0; s < seconds; s = (Date.now() - t0) / 1000) {
-    if (s > 50 && s < 125) { await keyEv('keyDown', 'z'); if (s < 60) await keyEv('keyDown', 'Enter'); await sleep(90); await keyEv('keyUp', 'z'); await keyEv('keyUp', 'Enter'); }
-    else if (s >= 125) await keyEv('keyDown', 'z');
+    if (ff9) {
+      // Title screen after about 52 s emulated: Start, then Cross through the menus.
+      if (s > 55 && s < 58) { await keyEv('keyDown', 'Enter'); await sleep(120); await keyEv('keyUp', 'Enter'); }
+      else if (s > 60 && s < 80) { await keyEv('keyDown', 'z'); await sleep(120); await keyEv('keyUp', 'z'); }
+    } else if (s > 50 && s < 125) { await keyEv('keyDown', 'z'); if (s < 60) await keyEv('keyDown', 'Enter'); await sleep(90); await keyEv('keyUp', 'z'); await keyEv('keyUp', 'Enter'); }
+    else if (s >= 125 && !ff9) await keyEv('keyDown', 'z');
     if (s >= nextLog) { nextLog += 10; await report(Math.round(s) + 's '); await shot(png.replace('.png', '-' + Math.round(s) + '.png')); }
     await sleep(900);
   }
@@ -97,6 +104,7 @@ try {
   await run('clearInterval(window.block); 0');
   await report('page blocked 80 %: ');
   await shot(png);
+  if (pal) console.log('canvas ' + await run(`(() => { const c = document.getElementById('display'); const r = c.getBoundingClientRect(); return c.width + 'x' + c.height + ', shown ' + r.width.toFixed(0) + 'x' + r.height.toFixed(0); })()`));
   const click = async (sel) => { await run(`document.querySelector('${sel}').click()`); await sleep(1500); return (await text('#btn-run')) + ' | ' + (await text('#stats')) + ' | ' + (await text('#message')); };
   console.log('pause:  ', await click('#btn-run'));
   console.log('resume: ', await click('#btn-run'));

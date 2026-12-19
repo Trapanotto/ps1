@@ -47,8 +47,18 @@
  *  - Instruction fetch from I/O works for mapped registers; a fetch from an
  *    unmapped I/O hole or the scratchpad is a bus error.
  */
+import type { CpuBusSide } from './dma';
 import type { Scheduler } from './scheduler';
 import type { MmioDevice } from './types';
+
+/** The DMA side of the bus arbitration (see dma.ts, "Bus ownership"). */
+interface DmaArbiter {
+  /** End of the DMA's current unit: a CPU bus access before it waits until it (and is served first then). */
+  holdUntil: number;
+  /** Start of the DMA's next unit: a CPU bus access issued at or after it lets the unit run first (catchUp). */
+  reqAt: number;
+  catchUp(): void;
+}
 
 export interface BusDevices {
   ram: Uint8Array;
@@ -87,6 +97,8 @@ export const RAM_FETCH_CYCLES = 3;
 // Timing region indices (each has 3 entries: byte, half, word).
 const R_EXP1 = 0;
 const R_EXP3 = 1;
+/** Cycles after which the undriven high data lane of EXP3 has floated high (fit). */
+const EXP3_FLOAT_AGE = 7;
 const R_BIOS = 2;
 const R_SPU = 3;
 const R_CDROM = 4;
@@ -139,11 +151,21 @@ export class Bus {
 
   /** Read latency per region/size (extra cycles). */
   readonly regionCost = new Int32Array(18);
+  /** Recovery period per region (COM0 when delay/size bit 8 is set, else 0). */
+  private readonly regionRecovery = new Int32Array(6);
+  /** Earliest start of the next external-bus read (recovery period of the previous one). */
+  private extReady = 0;
 
-  /** Last word on the internal I/O data bus (upper half of 16-bit register reads). */
+  /**
+   * Last word driven on the CPU data bus: RAM data accesses, RAM/BIOS instruction fetches (I-cache refills:
+   * the last word of the refill) and internal I/O accesses. Undriven upper halves of 16-bit I/O registers read it.
+   */
   private ioLatch = 0;
   /** Bus keeper of the (unconnected) expansion 3 region, 16 bits. */
   private exp3Latch = 0xffff;
+  /** Start of the bus cycle that last drove the keeper, and whether it was a byte store (see exp3Read). */
+  private exp3At = 0;
+  private exp3Byte = false;
   // SIO1 (serial port) stub registers: nothing is connected.
   private sio1Mode = 0;
   private sio1Ctrl = 0;
@@ -175,8 +197,11 @@ export class Bus {
     this.mdec = d.mdec;
     this.sio = d.sio;
     this.dma = d.dma;
-    const held = (d.dma as unknown as { held?: number }).held;
-    this.dmaHold = typeof held === 'number' ? (d.dma as unknown as { held: number }) : null;
+    const arb = d.dma as unknown as Partial<DmaArbiter> & { attachCpuBus?: (b: CpuBusSide) => void };
+    if (typeof arb.attachCpuBus === 'function' && typeof arb.holdUntil === 'number') {
+      this.arb = arb as DmaArbiter;
+      arb.attachCpuBus(this);
+    } else this.arb = { holdUntil: 0, reqAt: Infinity, catchUp() {} };
     this.reset();
   }
 
@@ -185,7 +210,8 @@ export class Bus {
     this.recomputeTiming();
     this.cacheCtrl = 0;
     this.wbUntil = 0;
-    this.wbHeld = this.dmaHold ? this.dmaHold.held : 0;
+    this.extReady = 0;
+    this.accEnd = 0;
     this.ramSize = 0x00000b88;
     this.post = 0;
     this.err = false;
@@ -202,7 +228,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramReadTime();
-      return this.ram32[(p & 0x1fffff) >>> 2];
+      return (this.ioLatch = this.ram32[(p & 0x1fffff) >>> 2]);
     }
     return this.slowRead(p, 4, a) | 0;
   }
@@ -212,6 +238,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramReadTime();
+      this.ioLatch = this.ram32[(p & 0x1fffff) >>> 2];
       return this.ram16[(p & 0x1fffff) >>> 1];
     }
     return this.slowRead(p, 2, a);
@@ -222,6 +249,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramReadTime();
+      this.ioLatch = this.ram32[(p & 0x1fffff) >>> 2];
       return this.ram[p & 0x1fffff];
     }
     return this.slowRead(p, 1, a);
@@ -236,7 +264,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramReadTime();
-      return this.ram32[(p & 0x1fffff) >>> 2];
+      return (this.ioLatch = this.ram32[(p & 0x1fffff) >>> 2]);
     }
     if (n === 1) return this.slowRead(p + lo, 1, a) << (lo << 3);
     if (n === 2 && (lo & 1) === 0) return this.slowRead(p + lo, 2, a) << (lo << 3);
@@ -247,52 +275,77 @@ export class Bus {
 
   /** Time until which the bus is busy draining the CPU's write buffer. */
   private wbUntil = 0;
+  /** End of the CPU's last bus access (reads, fetches, I/O writes). */
+  accEnd = 0;
+  private readonly arb: DmaArbiter;
 
-  /** DMA bus-hold total (see Dma.held) at the last write-buffer update. */
-  private wbHeld = 0;
-  private dmaHold: { held: number } | null = null;
-
-  /** The write buffer cannot drain while DMA owns the bus: push its end time back. */
-  private wbSync(): void {
-    const d = this.dmaHold;
-    if (d === null) return;
-    const h = d.held;
-    const delta = h - this.wbHeld;
-    if (delta !== 0) {
-      this.wbHeld = h;
-      if (this.wbUntil > this.sched.now - delta) this.wbUntil += delta;
-    }
+  /** CpuBusSide: end of the bus work the CPU has issued (see dma.ts). */
+  busyUntil(): number {
+    return this.wbUntil > this.accEnd ? this.wbUntil : this.accEnd;
   }
 
   /**
-   * RAM read: waits for the write buffer to drain (a load cannot overtake pending
-   * stores), then costs RAM_READ_CYCLES.
+   * The CPU needs the bus while the DMA owns it or has requested it (now < holdUntil or
+   * now >= reqAt): a request made while a unit runs is served at its release point; a request
+   * made after the DMA's request waits for the DMA's next unit.
+   */
+  private claimSlow(): void {
+    const sched = this.sched;
+    const arb = this.arb;
+    if (sched.now < arb.holdUntil) {
+      sched.now = arb.holdUntil;
+      return;
+    }
+    arb.catchUp();
+    if (sched.now < arb.holdUntil) sched.now = arb.holdUntil;
+  }
+
+  /**
+   * RAM read: waits for the bus and for the write buffer to drain (a load cannot overtake
+   * pending stores), then costs RAM_READ_CYCLES.
    */
   private ramReadTime(): void {
     const sched = this.sched;
-    this.wbSync();
+    if (sched.now < this.arb.holdUntil || sched.now >= this.arb.reqAt) this.claimSlow();
     if (this.wbUntil > sched.now) sched.now = this.wbUntil;
     sched.now += RAM_READ_CYCLES;
+    this.accEnd = sched.now;
+  }
+
+  /**
+   * External-bus read of timing region `r` (BIOS/EXP/SPU/CD-ROM): waits for the recovery period of the
+   * previous external read, adds the access latency and starts this read's recovery period.
+   */
+  private extRead(r: number, si: number): void {
+    const sched = this.sched;
+    if (this.extReady > sched.now) sched.now = this.extReady;
+    sched.now += this.regionCost[r * 3 + si];
+    this.extReady = sched.now + this.regionRecovery[r];
   }
 
   /** Non-RAM read: waits until the write buffer is empty (reads cannot overtake queued writes). */
   private wbWaitEmpty(): void {
-    this.wbSync();
     const t = this.wbUntil - (RAM_WRITE_CYCLES - WB_HANDOFF_CYCLES);
     if (t > this.sched.now) this.sched.now = t;
   }
 
   /**
    * RAM write: goes into the 4-entry write buffer and is written in the background,
-   * RAM_WRITE_CYCLES per entry. The CPU only stalls when the buffer is full.
+   * RAM_WRITE_CYCLES per entry, not before the DMA releases the bus. The CPU only stalls
+   * when the buffer is full.
    */
   private ramWriteTime(): void {
     const sched = this.sched;
-    this.wbSync();
+    const arb = this.arb;
+    if (sched.now >= arb.reqAt && sched.now >= arb.holdUntil) arb.catchUp();
+    const h = arb.holdUntil;
     const now = sched.now;
-    const until = (this.wbUntil > now ? this.wbUntil : now) + RAM_WRITE_CYCLES;
+    let base = this.wbUntil > now ? this.wbUntil : now;
+    if (base < h) base = h;
+    const until = base + RAM_WRITE_CYCLES;
     this.wbUntil = until;
-    if (until - now > 4 * RAM_WRITE_CYCLES) sched.now = until - 4 * RAM_WRITE_CYCLES;
+    const ref = now > h ? now : h;
+    if (until - ref > 4 * RAM_WRITE_CYCLES) sched.now = until - 4 * RAM_WRITE_CYCLES;
   }
 
   // --------------------------------------------------------------- CPU writes
@@ -302,7 +355,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramWriteTime();
-      this.ram32[(p & 0x1fffff) >>> 2] = v;
+      this.ram32[(p & 0x1fffff) >>> 2] = this.ioLatch = v;
       return;
     }
     this.slowWrite(p, 4, v >>> 0, a);
@@ -312,6 +365,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramWriteTime();
+      this.ioLatch = v;
       this.ram16[(p & 0x1fffff) >>> 1] = v;
       return;
     }
@@ -322,6 +376,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramWriteTime();
+      this.ioLatch = v;
       this.ram[p & 0x1fffff] = v;
       return;
     }
@@ -336,6 +391,7 @@ export class Bus {
     const p = (a & SEG[a >>> 29]) >>> 0;
     if (p < 0x00800000) {
       this.ramWriteTime();
+      this.ioLatch = v;
       const b = p & 0x1fffff;
       for (let i = lo; i < lo + n; i++) this.ram[b + i] = v >>> (i << 3);
       return;
@@ -371,8 +427,9 @@ export class Bus {
    * for regions that cannot supply instructions (scratchpad, I/O holes, unmapped).
    */
   fetchWord(p: number): number {
-    if (p < 0x00800000) return this.ram32[(p & 0x1fffff) >>> 2];
-    if (p >= 0x1fc00000 && p < 0x1fc80000) return this.bios32[(p & 0x7ffff) >>> 2];
+    if (this.sched.now < this.arb.holdUntil || this.sched.now >= this.arb.reqAt) this.claimSlow();
+    if (p < 0x00800000) return (this.ioLatch = this.ram32[(p & 0x1fffff) >>> 2]);
+    if (p >= 0x1fc00000 && p < 0x1fc80000) return (this.ioLatch = this.bios32[(p & 0x7ffff) >>> 2]);
     if (p >= 0x1f000000 && p < 0x1f800000) return -1; // EXP1 open bus
     if (p >= 0x1fa00000 && p < 0x1fc00000) return -1; // EXP3 open bus
     if (p >= 0x1f801000 && p < 0x1f802000 && ioFetchable(p & 0xffc)) return this.ioRead(p, 4) | 0;
@@ -380,8 +437,17 @@ export class Bus {
     return 0;
   }
 
-  /** Extra cycles for one uncached instruction word fetch from physical `p` (I/O: charged by fetchWord). */
+  /**
+   * Extra cycles for one uncached instruction word fetch from physical `p` (I/O: charged by fetchWord).
+   * Records the end of the fetch as the CPU's last bus access, assuming the caller adds the cost now.
+   */
   fetchCost(p: number): number {
+    const c = this.fetchCycles(p);
+    this.accEnd = this.sched.now + c;
+    return c;
+  }
+
+  private fetchCycles(p: number): number {
     if (p < 0x00800000) return RAM_FETCH_CYCLES;
     if (p >= 0x1fc00000 && p < 0x1fc80000) return this.regionCost[R_BIOS * 3 + 2];
     if (p >= 0x1f000000 && p < 0x1f800000) return this.regionCost[R_EXP1 * 3 + 2];
@@ -406,26 +472,39 @@ export class Bus {
       // KSEG2 cache control area (inside the CPU: no bus cycle).
       return p === 0xfffe0130 ? this.cacheCtrl >>> 0 : 0;
     }
+    if (sched.now < this.arb.holdUntil || sched.now >= this.arb.reqAt) this.claimSlow();
     this.wbWaitEmpty();
+    const t0 = sched.now;
+    const v = this.busRead(p, size);
+    // Internal I/O registers answer in one bus cycle (the rest of the load is the CPU's own
+    // latency); external regions hold the bus for the whole access.
+    const off = p - 0x1f801000;
+    this.accEnd = off >= 0 && off < 0x1000 && off < 0xc00 && (off < 0x800 || off >= 0x804) ? t0 + 1 : sched.now;
+    return v;
+  }
+
+  /** Read from I/O or an external region (after waiting for the bus). */
+  private busRead(p: number, size: number): number {
     if (p >= 0x1f801000 && p < 0x1f802000) return this.ioRead(p, size);
     const si = SIZE_IDX[size];
     if (p >= 0x1fc00000 && p < 0x1fc80000) {
-      sched.now += this.regionCost[R_BIOS * 3 + si];
+      this.extRead(R_BIOS, si);
       const o = p & 0x7ffff;
       return size === 4 ? this.bios32[o >>> 2] >>> 0 : size === 2 ? this.bios16[o >>> 1] : this.bios[o];
     }
     if (p >= 0x1f000000 && p < 0x1f800000) {
       // Expansion 1 (parallel port): nothing connected, open bus reads all ones.
-      sched.now += this.regionCost[R_EXP1 * 3 + si];
+      this.extRead(R_EXP1, si);
       return SIZE_MASK[size];
     }
     if (p >= 0x1f802000 && p < 0x1f804000) {
-      sched.now += this.regionCost[R_EXP2 * 3 + si];
+      this.extRead(R_EXP2, si);
       return SIZE_MASK[size];
     }
     if (p >= 0x1fa00000 && p < 0x1fc00000) {
-      sched.now += this.regionCost[R_EXP3 * 3 + si];
-      return this.exp3Read(p, size);
+      const age = this.sched.now - this.exp3At;
+      this.extRead(R_EXP3, si);
+      return this.exp3Read(p, size, age);
     }
     this.err = true;
     return 0;
@@ -443,6 +522,11 @@ export class Bus {
       else this.scratch[o] = v;
       return;
     }
+    if (p < 0xfffe0000) {
+      // The device must see the write after the DMA's bus work (the CPU waits for the bus).
+      if (this.sched.now < this.arb.holdUntil || this.sched.now >= this.arb.reqAt) this.claimSlow();
+      this.accEnd = this.sched.now;
+    }
     if (p >= 0x1f801000 && p < 0x1f802000) {
       this.ioWrite(p, size, v);
       return;
@@ -456,6 +540,9 @@ export class Bus {
     if (p >= 0x1fa00000 && p < 0x1fc00000) {
       // EXP3: nothing connected, the 16-bit bus keeper holds the last value.
       this.exp3Latch = size === 4 ? v >>> 16 : v & 0xffff;
+      // A word store is two halfword cycles; the keeper holds the second one.
+      this.exp3At = this.sched.now + (size === 4 ? this.regionCost[R_EXP3 * 3 + 1] : 0);
+      this.exp3Byte = size === 1;
       return;
     }
     if (p >= 0xfffe0000) {
@@ -465,8 +552,17 @@ export class Bus {
     this.err = true;
   }
 
-  private exp3Read(p: number, size: number): number {
-    const l = this.exp3Latch;
+  /**
+   * Read of the unconnected expansion 3 region: the data lines are not driven, so the CPU sees what the last
+   * bus cycle left on them (the keeper). Measured on hardware (cpu/io-access-bitwidth): the value is intact for
+   * a while after the last drive, then the high lane floats high (bit 15 holds one cycle longer after a
+   * halfword/word store than after a byte store); the low lane keeps its value. Each read cycle also lets the
+   * high lane float, which gives the 0xff.. in the upper half of a 32-bit read.
+   * `age` is the number of cycles since the cycle that last drove the lines started.
+   */
+  private exp3Read(p: number, size: number, age: number): number {
+    let l = this.exp3Latch;
+    if (age >= EXP3_FLOAT_AGE) l |= this.exp3Byte || age > EXP3_FLOAT_AGE ? 0xff00 : 0x7f00;
     // After one bus cycle the undriven upper byte has floated high.
     this.exp3Latch = 0xff00 | (l & 0xff);
     if (size === 4) return ((this.exp3Latch << 16) | l) >>> 0;
@@ -483,13 +579,13 @@ export class Bus {
     const off = p & 0xfff;
     const sched = this.sched;
     if (off >= 0xc00) {
-      sched.now += this.regionCost[R_SPU * 3 + SIZE_IDX[size]];
+      this.extRead(R_SPU, SIZE_IDX[size]);
       return this.spu.read(p, size);
     }
     let w: number;
     if (off >= 0x800) {
       if (off < 0x804) {
-        sched.now += this.regionCost[R_CDROM * 3 + SIZE_IDX[size]];
+        this.extRead(R_CDROM, SIZE_IDX[size]);
         if (size === 1) return this.cdrom.read(p, 1);
         // 8-bit device: a wider access repeats the byte access at the same address.
         let v = 0;
@@ -602,7 +698,9 @@ export class Bus {
     if (g === 0) return SIZE_MASK[size]; // RX data: empty FIFO reads open bus
     else if (g === 4) w = 0x00000005;
     else if (g === 8) w = this.sio1Mode | (this.sio1Ctrl << 16);
-    else w = this.sio1Baud << 16;
+    // 1F80105C (SIO_MISC) reads C0C0h on hardware even after writing 0 (cpu/io-access-bitwidth: the LWL half of
+    // a 32-bit read at 1F80105A); meaning unknown, writes are ignored.
+    else w = 0xc0c0 | (this.sio1Baud << 16);
     return size === 4 ? w >>> 0 : (w >>> ((p & 3) << 3)) & SIZE_MASK[size];
   }
 
@@ -643,6 +741,7 @@ export class Bus {
       this.regionCost[r * 3] = b - 1;
       this.regionCost[r * 3 + 1] = h - 1;
       this.regionCost[r * 3 + 2] = w - 1;
+      this.regionRecovery[r] = d & 0x100 ? com0 : 0;
     }
   }
 }

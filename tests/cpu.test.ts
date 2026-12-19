@@ -35,6 +35,7 @@ import { Scheduler } from '../src/core/scheduler';
 import { Interrupts } from '../src/core/irq';
 import { Bus } from '../src/core/bus';
 import { Cpu } from '../src/core/cpu/cpu';
+import { Dma } from '../src/core/dma';
 import type { MmioDevice } from '../src/core/types';
 
 // ------------------------------------------------------------------ assembler
@@ -734,6 +735,41 @@ describe('Bus', () => {
     expect(m.bus.regionCost[3 * 3 + 2]).not.toBe(before);
   });
 
+  it('external-bus reads wait for the recovery period (COM0 when delay bit 8 is set; cpu/access-time SPU)', () => {
+    const m = machine();
+    const cost = m.bus.regionCost[3 * 3 + 1]; // SPU halfword
+    let t = m.sched.now;
+    m.bus.read16(0x1f801c00);
+    m.bus.read16(0x1f801c00);
+    // BIOS SPU delay 0x200931E1 has bit 8 set; COM_DELAY 0x31125 -> COM0 = 5.
+    expect(m.sched.now - t).toBe(2 * cost + 5);
+    // Without bit 8 there is no recovery period.
+    m.bus.write32(0x1f801014, 0x200930e1);
+    const cost2 = m.bus.regionCost[3 * 3 + 1];
+    m.sched.now += 100;
+    t = m.sched.now;
+    m.bus.read16(0x1f801c00);
+    m.bus.read16(0x1f801c00);
+    expect(m.sched.now - t).toBe(2 * cost2);
+  });
+
+  it('SIO1 MISC (1F80105C) reads C0C0h, writes are ignored (cpu/io-access-bitwidth)', () => {
+    const m = machine();
+    m.bus.write16(0x1f80105c, 0);
+    expect(m.bus.read16(0x1f80105c)).toBe(0xc0c0);
+    expect(m.bus.read32(0x1f80105c) & 0xffff).toBe(0xc0c0);
+  });
+
+  it('RAM data accesses drive the latch read back in the upper half of 16-bit I/O registers', () => {
+    const m = machine();
+    m.devs.timers.value = 0x5678;
+    m.bus.write32(0x80000100, 0xabcd0000);
+    expect(m.bus.read32(0x1f801100) >>> 0).toBe(0xabcd5678);
+    poke32(m, 0x80000200, 0x12340000);
+    m.bus.read32(0x80000200);
+    expect(m.bus.read32(0x1f801100) >>> 0).toBe(0x12345678);
+  });
+
   it('RAM read cost is charged to the scheduler', () => {
     const m = machine();
     const t = m.sched.now;
@@ -812,6 +848,37 @@ describe('Coprocessors and I/O data path (ps1-tests cpu/cop, io-access-bitwidth,
     expect(m.bus.read16(0x1f801074)).toBe(0x678);
   });
 
+  it('I-cache refills of pc+4/pc+8 happen before a load data access (io-access-bitwidth T0_TARGET 0x3C045678)', () => {
+    // lw at +8: pc+8 (+0x10) starts a new cache line, refilled from +0x10 to +0x1C before the timer read;
+    // the last refilled word (lui $4,0xABCD = 0x3C04ABCD) is the latch the timer's upper half reads.
+    const m = machine();
+    m.devs.timers.value = 0x5678;
+    m.bus.write32(0xfffe0130, 0x800);
+    start(m, [lui(1, 0x1f80), nop, lw(2, 0x1100, 1), nop, nop, self, nop, lui(4, 0xabcd)]);
+    runCycles(m, 200);
+    expect(m.cpu.gpr[2] >>> 0).toBe(0x3c045678);
+  });
+
+  it('EXP3 bus keeper: intact right after the drive, high lane floats later, one read cycle floats it (io-access-bitwidth)', () => {
+    const E3 = 0x1fa00000;
+    const m = machine();
+    // Immediately after a byte or halfword store the keeper is intact; a 32-bit read's upper half is its low
+    // byte with the high lane floated.
+    m.bus.write8(E3, 0x12345678);
+    expect(m.bus.read32(E3) >>> 0).toBe(0xff785678);
+    m.bus.write32(E3, 0x12345678);
+    expect(m.bus.read32(E3) >>> 0).toBe(0xff341234);
+    // After a pause the undriven high lane has floated: byte store -> all bits, halfword store -> all but D15.
+    m.bus.write8(E3, 0x12345678);
+    m.sched.now += 7;
+    expect(m.bus.read16(E3)).toBe(0xff78);
+    m.bus.write16(E3, 0x12345678);
+    m.sched.now += 7;
+    expect(m.bus.read16(E3)).toBe(0x7f78);
+    // The low lane keeps its value.
+    expect(m.bus.read8(E3)).toBe(0x78);
+  });
+
   it('code runs from mapped I/O registers; I/O holes and the scratchpad give IBE', () => {
     const m = machine();
     load(m, 0x80000080, handler);
@@ -826,5 +893,78 @@ describe('Coprocessors and I/O data path (ps1-tests cpu/cop, io-access-bitwidth,
     start(m2, [lui(1, 0x1f80), ori(1, 1, 0x1078), jr(1), nop]);
     runCycles(m2, 200);
     expect((m2.cpu.gpr[26] >>> 2) & 0x1f).toBe(6);
+  });
+});
+
+describe('Bus ownership during DMA', () => {
+  /** Machine with the real DMA controller on the bus (GPU port accepts everything). */
+  function dmaMachine() {
+    const sched = new Scheduler();
+    const irq = new Interrupts();
+    const ram = new Uint8Array(2 * 1024 * 1024);
+    const bios = new Uint8Array(512 * 1024);
+    const devs: Record<string, StubDevice> = {};
+    for (const n of ['timers', 'gpu', 'cdrom', 'spu', 'mdec', 'sio']) devs[n] = new StubDevice();
+    const port = { dmaRead: () => 0, dmaWrite: () => {} };
+    const dma = new Dma(sched, irq, ram, { gpu: port, cdrom: port, spu: port, mdec: port });
+    dma.reset();
+    const bus = new Bus(sched, { ram, bios, irq, ...devs, dma } as unknown as ConstructorParameters<typeof Bus>[1]);
+    const cpu = new Cpu(sched, bus, irq);
+    const stopId = sched.register('stop', () => {});
+    const m: Machine = { sched, irq, ram, bios, bus, cpu, devs, stopId };
+    m.bus.write32(0xfffe0130, 0x800);
+    return { m, dma };
+  }
+  /** Linked list of n empty nodes at 0x100000. */
+  function startList(m: Machine, n: number): void {
+    for (let i = 0; i < n; i++) poke32(m, 0x100000 + i * 4, i === n - 1 ? 0x00ffffff : 0x100000 + (i + 1) * 4);
+    m.bus.write32(0x1f8010f0, 0x07654321 | 0x800);
+    m.bus.write32(0x1f8010a0, 0x100000);
+    m.bus.write32(0x1f8010a8, 0x01000401);
+  }
+  const madr = (m: Machine): number => m.bus.read32(0x1f8010a0) >>> 0;
+
+  const aluLoop = [addiu(1, 0, 200), addiu(1, 1, -1), bne(1, 0, -2), nop, self, nop];
+
+  it('cached code keeps running at full speed while a list transfer owns the bus', () => {
+    const quiet = dmaMachine();
+    start(quiet.m, aluLoop);
+    runUntil(quiet.m, PROG + 4); // warm the cache lines
+    const ref = runUntil(quiet.m, PROG + 16);
+
+    const busy = dmaMachine();
+    start(busy.m, aluLoop);
+    runUntil(busy.m, PROG + 4);
+    const t0 = busy.m.sched.now;
+    startList(busy.m, 3000);
+    expect(busy.m.sched.now).toBe(t0); // the CHCR write does not halt the CPU
+    expect(runUntil(busy.m, PROG + 16)).toBe(ref);
+    expect(madr(busy.m)).toBeGreaterThan(0x100000); // ... and the list went on meanwhile
+  });
+
+  it('a RAM read waits for the release point of the list window', () => {
+    const { m, dma } = dmaMachine();
+    start(m, [lui(5, 0x8000), nop, lw(4, 0x40, 5), nop, self, nop]);
+    runUntil(m, PROG + 16); // all lines cached
+    m.cpu.setPc(PROG + 8); // the lw is next
+    const t0 = m.sched.now;
+    startList(m, 3000);
+    const release = dma.holdUntil;
+    expect(release).toBeCloseTo(t0 + 6.77, 6);
+    const dt = runUntil(m, PROG + 12);
+    // the load could not start before the window ended, then costs its 4 RAM clks
+    expect(t0 + dt).toBeCloseTo(release + 4, 6);
+  });
+
+  it('a CPU doing nothing but bus accesses does not overtake the list', () => {
+    const { m } = dmaMachine();
+    // uncached loop: every instruction fetch is a bus access
+    const at = 0xa0010000;
+    start(m, [addiu(1, 0, 100), addiu(1, 1, -1), bne(1, 0, -2), nop, self, nop], at);
+    startList(m, 3000);
+    runUntil(m, at + 16, 1e6);
+    // 3 fetches per iteration, at least 6 nodes per window between them
+    const nodes = (madr(m) - 0x100000) / 4;
+    expect(nodes).toBeGreaterThanOrEqual(6 * 300);
   });
 });

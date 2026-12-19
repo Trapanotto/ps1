@@ -561,6 +561,7 @@ export class Cpu {
             this.exception(EXC_ADEL, 0);
             continue;
           }
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const v = bus.read8(addr);
           if (bus.err) {
             bus.err = false;
@@ -578,6 +579,7 @@ export class Cpu {
             this.exception(EXC_ADEL, 0);
             continue;
           }
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const v = bus.read16(addr);
           if (bus.err) {
             bus.err = false;
@@ -598,6 +600,7 @@ export class Cpu {
           }
           // Only the bytes that are merged are accessed (matters for I/O timing/side effects).
           const k = addr & 3;
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const m = (instr >>> 26) === 0x22 ? bus.readPartial((addr & ~3) >>> 0, 0, k + 1) : bus.readPartial((addr & ~3) >>> 0, k, 4 - k);
           if (bus.err) {
             bus.err = false;
@@ -622,6 +625,7 @@ export class Cpu {
             this.exception(EXC_ADEL, 0);
             continue;
           }
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const v = bus.read32(addr);
           if (bus.err) {
             bus.err = false;
@@ -643,6 +647,7 @@ export class Cpu {
             this.exception(EXC_ADEL, 0);
             continue;
           }
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const v = bus.read8(addr);
           if (bus.err) {
             bus.err = false;
@@ -660,6 +665,7 @@ export class Cpu {
             this.exception(EXC_ADEL, 0);
             continue;
           }
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const v = bus.read16(addr);
           if (bus.err) {
             bus.err = false;
@@ -681,6 +687,7 @@ export class Cpu {
           }
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, gpr[rt]);
           else {
+            if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
             bus.write8(addr, gpr[rt]); // whole register on the data bus
             if (bus.err) {
               bus.err = false;
@@ -700,6 +707,7 @@ export class Cpu {
           }
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, gpr[rt]);
           else {
+            if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
             bus.write16(addr, gpr[rt]);
             if (bus.err) {
               bus.err = false;
@@ -726,6 +734,7 @@ export class Cpu {
           }
           // Byte-enable write: only the selected bytes are written.
           const k = addr & 3;
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           if ((instr >>> 26) === 0x2a) bus.writePartial(aligned, 0, k + 1, r >>> ((3 - k) << 3));
           else bus.writePartial(aligned, k, 4 - k, r << (k << 3));
           if (bus.err) {
@@ -745,6 +754,7 @@ export class Cpu {
           }
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, gpr[rt]);
           else {
+            if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
             bus.write32(addr, gpr[rt]);
             if (bus.err) {
               bus.err = false;
@@ -768,6 +778,7 @@ export class Cpu {
             this.exception(EXC_ADEL, 0);
             continue;
           }
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
           const v = bus.read32(addr);
           if (bus.err) {
             bus.err = false;
@@ -794,6 +805,7 @@ export class Cpu {
           const v = this.gte.readData(rt);
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, v);
           else {
+            if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
             bus.write32(addr, v);
             if (bus.err) {
               bus.err = false;
@@ -842,6 +854,30 @@ export class Cpu {
     this.nldVal = value >>> 0;
   }
 
+  /**
+   * I-cache misses of the next two instructions (IF stage) are serviced before a load's or store's data access
+   * (MEM stage): the access reaches the device after the refill, and an undriven bus half reads the refill's last
+   * word (ps1-tests cpu/io-access-bitwidth: T0_TARGET 0x3c045678 after a refill at lw+8, I_MASK keeps 0x1234
+   * when the refill comes before the sw). Uncached fetches are not reordered.
+   */
+  private fetchAhead(): void {
+    const tags = this.icacheTag;
+    let p = this.pc;
+    for (let i = 0; i < 2; i++, p = this.nextPc) {
+      const seg = p >>> 29;
+      if (seg > 4 || (p & 3) !== 0 || (seg === 4 && (this.sr & 2) !== 0)) return;
+      const phys = (p & SEG[seg]) | 0;
+      if (tags[(phys >>> 2) & 0x3ff] !== phys) {
+        this.refill(phys >>> 0);
+        if (this.bus.err) {
+          // The fetch itself raises the bus error when it is reached.
+          this.bus.err = false;
+          return;
+        }
+      }
+    }
+  }
+
   /** Fill an I-cache line starting at the missing word; returns the instruction. */
   private refill(phys: number): number {
     const tags = this.icacheTag;
@@ -853,6 +889,9 @@ export class Cpu {
     for (let i = 0; i < w; i++) tags[line + i] = -1;
     for (let i = w; i < 4; i++) {
       const a = (base + (i << 2)) >>> 0;
+      // Each word of the refill is its own bus request: during a DMA every word waits for a
+      // release point (with one request per burst the SCPH-1001 shell overtakes its own GPU
+      // list and hangs with "GPU timeout").
       data[line + i] = bus.fetchWord(a);
       tags[line + i] = a | 0;
     }
@@ -862,6 +901,7 @@ export class Cpu {
     }
     const n = 4 - w;
     this.sched.now += phys < 0x00800000 ? 2 + n : bus.fetchCost(phys) * n;
+    bus.accEnd = this.sched.now;
     return data[line + w];
   }
 

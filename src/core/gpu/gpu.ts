@@ -25,6 +25,10 @@ const MODE_CMD = 0;
 const MODE_VRAM_WRITE = 1;
 const MODE_POLYLINE = 2;
 
+/** CPU->VRAM data: FIFO words and CPU cycles per word the GPU takes out of it (see dmaWrite). */
+const VRAM_FIFO_SIZE = 16;
+const VRAM_FIFO_DRAIN = 1.25;
+
 function sx11(v: number): number {
   return (v << 21) >> 21;
 }
@@ -121,6 +125,7 @@ export class Gpu implements MmioDevice, DmaPort {
   private plY = 0;
   private plCol = 0;
   private plPrevCol = 0;
+  private plStale = 0;
 
   // vertex scratch (up to 4 vertices)
   private readonly px = new Int32Array(4);
@@ -149,6 +154,9 @@ export class Gpu implements MmioDevice, DmaPort {
   private readonly fifoWords = new Int32Array(16);
   private fifoHead = 0;
   private fifoCount = 0;
+  /** FIFO level (words) of DMA-fed CPU->VRAM data at time vramFifoAt (see dmaWrite). */
+  private vramFifo = 0;
+  private vramFifoAt = 0;
   private pixAcc = 0;
   private rowAcc = 0;
   private extraTicks = 0;
@@ -282,13 +290,35 @@ export class Gpu implements MmioDevice, DmaPort {
   }
 
   dmaWrite(value: number): void {
+    if (this.mode === MODE_VRAM_WRITE) {
+      // CPU->VRAM image data goes through the FIFO, which the GPU empties at VRAM_FIFO_DRAIN
+      // cycles per word. DMA writes do not wait for room (sync mode 0 ignores DREQ, sync
+      // mode 1 only checks it per block): a word arriving at a full FIFO is lost, so the
+      // transfer never completes and GPUSTAT.26 stays 0 (ps1-tests dma/chopping: bursts of
+      // >= 128 words report "GPU busy", bursts of <= 64 words do not).
+      const now = this.sched.now;
+      let lvl = this.vramFifo - (now - this.vramFifoAt) / VRAM_FIFO_DRAIN;
+      if (lvl < 0) lvl = 0;
+      this.vramFifoAt = now;
+      if (lvl + 1 > VRAM_FIFO_SIZE) {
+        this.vramFifo = lvl;
+        return;
+      }
+      this.vramFifo = lvl + 1;
+    }
     this.gp0(value >>> 0);
   }
 
   /** DREQ: earliest time the 16-word command FIFO has room for `words` more words. */
   dmaReadyAt(words: number): number {
     const now = this.sched.now;
-    if (this.mode !== MODE_CMD) return now; // parameters / image data of a running command
+    if (this.mode === MODE_VRAM_WRITE) {
+      // Image data: room for the block in the CPU->VRAM FIFO (see dmaWrite).
+      const need = this.vramFifo - (VRAM_FIFO_SIZE - (words > VRAM_FIFO_SIZE ? VRAM_FIFO_SIZE : words));
+      const t = this.vramFifoAt + need * VRAM_FIFO_DRAIN;
+      return t < now ? now : t;
+    }
+    if (this.mode !== MODE_CMD) return now; // parameters of a running command
     let queued = 0;
     let t = now;
     const starts = this.fifoStart;
@@ -344,8 +374,12 @@ export class Gpu implements MmioDevice, DmaPort {
     if (this.interlace) s |= 1 << 22;
     if (this.displayDisabled) s |= 1 << 23;
     if (this.irqFlag) s |= 1 << 24;
-    const readyRecv = this.mode === MODE_CMD || this.mode === MODE_VRAM_WRITE || this.mode === MODE_POLYLINE;
     const idle = this.sched.now >= this.busyUntil;
+    // bit 28 (ready for a DMA block) is also 0 while a command executes: PSn00bSDK DrawSync polls it,
+    // and gpu/bandwidth then shows 400 x (draw time + loop) per line; with it set the draws
+    // overlapped the CPU loop through the FIFO and "(semi)" lines diverged by up to 70 hblanks
+    // from the identical non-semi ones (hardware: 0-1).
+    const readyRecv = this.mode === MODE_VRAM_WRITE || ((this.mode === MODE_CMD || this.mode === MODE_POLYLINE) && idle);
     const readyCmd = (this.mode === MODE_CMD || this.mode === MODE_POLYLINE) && idle;
     const readyRead = this.rdActive && idle;
     if (readyCmd) s |= 1 << 26;
@@ -657,10 +691,15 @@ export class Gpu implements MmioDevice, DmaPort {
     if (cmd >= 0xa0) return 0;
     if (cmd >= 0x80) return this.extraTicks;
     if (cmd >= 0x40 && cmd < 0x60) return 46 + this.pixAcc * ((cmd & 2) !== 0 ? 1.4 : 1);
-    let rate = cmd < 0x60 ? 0.8 : 0.82;
-    if (((cmd & 2) !== 0 && (cmd & 4) === 0) || this.maskCheck) rate += 0.44;
-    if ((cmd & 4) !== 0) rate += this.texDepth === 2 ? (cmd < 0x60 ? 3.6 : 1.7) : this.texDepth === 1 ? 1.2 : 0.86;
-    return 46 + this.rowAcc * 7.8 + this.pixAcc * rate;
+    // Per pixel: flat 0.8225 (polygon) / 0.811 (rectangle), +0.43 semi-transparent (untextured) or
+    // mask-checked, + texture fetch. Per span: 4.09 (polygon, from the 1/4 and 1/2 off-screen quads,
+    // whose clipped rows cost nothing) / 7.8 (rectangle). All 320x240, gpu/bandwidth (GPUSTAT.28 serialises
+    // the 400 draws, so each line is 400 x the command time plus a constant).
+    const poly = cmd < 0x60;
+    let rate = poly ? 0.8226 : 0.8114;
+    if (((cmd & 2) !== 0 && (cmd & 4) === 0) || this.maskCheck) rate += poly ? 0.4354 : 0.4278;
+    if ((cmd & 4) !== 0) rate += this.texDepth === 2 ? (poly ? 3.5823 : 1.7) : this.texDepth === 1 ? 1.2 : 0.8372;
+    return 46 + this.rowAcc * (poly ? 4.09 : 7.8) + this.pixAcc * rate;
   }
 
   /**
@@ -807,7 +846,7 @@ export class Gpu implements MmioDevice, DmaPort {
     const y = (buf[1] >> 16) & 0x1ff;
     const w = (((buf[2] & 0x3ff) + 0xf) & ~0xf) | 0;
     const h = (buf[2] >> 16) & 0x1ff;
-    this.extraTicks = 46 + h * (w / 8 + 0.7);
+    this.extraTicks = 46 + h * (w / 8 + 0.525);
     const vram = this.vram;
     for (let j = 0; j < h; j++) {
       const row = ((y + j) & 511) << 10;
@@ -830,7 +869,7 @@ export class Gpu implements MmioDevice, DmaPort {
     const vram = this.vram;
     const check = this.maskCheck;
     const mo = this.maskOr;
-    this.extraTicks = 46 + w * h * 2.15;
+    this.extraTicks = 46 + w * h * 2.1201;
     const line = this.copyLine;
     for (let j = 0; j < h; j++) {
       const srow = ((sy + j) & 511) << 10;
@@ -1319,10 +1358,13 @@ export class Gpu implements MmioDevice, DmaPort {
       return;
     }
     if (this.plGouraud && !this.plHaveColor) {
-      this.plCol = w & 0xffffff;
+      // Observed on hardware (gpu/lines): an all-zero colour word does not load the colour
+      // latch; the latch still holds the last vertex word of a flat poly-line.
+      this.plCol = (w & 0xffffff) !== 0 ? w & 0xffffff : this.plStale;
       this.plHaveColor = true;
       return;
     }
+    if (!this.plGouraud) this.plStale = w & 0xffffff;
     this.plHaveColor = false;
     const x = sx11(w & 0x7ff) + this.offX;
     const y = sx11((w >> 16) & 0x7ff) + this.offY;

@@ -20,6 +20,16 @@ export const CD_SECTOR_2X = CPU_HZ / 150; // 225792
  * ps1-tests cdrom/timing on hardware: 24k-180k, mean 46k-58k depending on the command.
  */
 export const CD_FIRST_DELAY = 0xc4e1;
+/**
+ * Per-command means of the same measurement (cdrom/timing, 100 runs each, includes ~85 cycles of the test's own
+ * interrupt latency). The hardware spread around these (min ~24k, max 140k-180k) is controller / mechanical
+ * jitter that is not modelled; only the mean is.
+ */
+export const GETSTAT_FIRST_DELAY = 45_908;
+const MUTE_FIRST_DELAY = 49_463;
+const DEMUTE_FIRST_DELAY = 49_123;
+const SETLOC_FIRST_DELAY = 57_870;
+const SETMODE_FIRST_DELAY = 48_157;
 /** ReadN / ReadS / Play acknowledge: hardware shows a bimodal 34k / 110k+ with a mean of ~78k. */
 export const READ_FIRST_DELAY = 77_000;
 /** Pause acknowledge while reading (hardware: 28.6k - 43.8k). */
@@ -535,7 +545,7 @@ export class Cdrom implements MmioDevice, DmaPort, CdAudioSource {
 
     switch (cmd) {
       case 0x01: // GetStat
-        this.first(CD_FIRST_DELAY, 3, [stat]);
+        this.first(GETSTAT_FIRST_DELAY, 3, [stat]);
         if (!this.lidOpen) {
           this.shellOpen = false;
           this.seekError = false;
@@ -551,7 +561,7 @@ export class Cdrom implements MmioDevice, DmaPort, CdAudioSource {
         const lba = (unbcd(p[0]) * 60 + unbcd(p[1])) * 75 + unbcd(p[2]) - 150;
         this.seekLba = lba;
         this.setlocPending = true;
-        this.first(CD_FIRST_DELAY, 3, [stat]);
+        this.first(SETLOC_FIRST_DELAY, 3, [stat]);
         break;
       }
 
@@ -664,11 +674,11 @@ export class Cdrom implements MmioDevice, DmaPort, CdAudioSource {
 
       case 0x0b: // Mute
         this.muted = true;
-        this.first(CD_FIRST_DELAY, 3, [stat]);
+        this.first(MUTE_FIRST_DELAY, 3, [stat]);
         break;
       case 0x0c: // Demute
         this.muted = false;
-        this.first(CD_FIRST_DELAY, 3, [stat]);
+        this.first(DEMUTE_FIRST_DELAY, 3, [stat]);
         break;
 
       case 0x0d: // SetFilter
@@ -679,7 +689,7 @@ export class Cdrom implements MmioDevice, DmaPort, CdAudioSource {
 
       case 0x0e: // SetMode
         this.mode = p[0];
-        this.first(CD_FIRST_DELAY, 3, [stat]);
+        this.first(SETMODE_FIRST_DELAY, 3, [stat]);
         break;
 
       case 0x0f: // GetParam
@@ -700,7 +710,11 @@ export class Cdrom implements MmioDevice, DmaPort, CdAudioSource {
           this.error(ERR_NOT_READY);
           break;
         }
-        const q = this.subQ(this.curLba);
+        // A sector whose Q fails its checksum leaves the previously read position in place.
+        let qLba = this.curLba;
+        const bad = disc.badSubQ;
+        if (bad) while (bad.has(qLba)) qLba--;
+        const q = this.subQ(qLba);
         this.first(CD_FIRST_DELAY, 3, q);
         break;
       }

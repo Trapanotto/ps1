@@ -350,7 +350,42 @@ function loadImageDisc(files: { name: string; data: Uint8Array }[]): Disc {
  * the layout; otherwise a single .bin/.img (2352-byte sectors) or .iso/2048-byte
  * image is treated as one data track.
  */
-export function loadDisc(files: { name: string; data: Uint8Array }[]): Disc {
+const SUBQ_FILE = /\.(sbi|lsd)$/i;
+
+/**
+ * Reads the list of sectors with a deliberately corrupted subchannel Q from an .sbi file
+ * ("SBI\0", then MSF in BCD, a type byte and 10/3/3 bytes for type 1/2/3) or an .lsd file
+ * (records of MSF in BCD followed by 12 bytes of Q data).
+ */
+export function parseSubQFile(name: string, data: Uint8Array): Set<number> {
+  const bad = new Set<number>();
+  const add = (o: number) => bad.add(msfToLba(fromBcd(data[o]), fromBcd(data[o + 1]), fromBcd(data[o + 2])));
+  if (/\.lsd$/i.test(name)) {
+    if (data.length % 15 !== 0) throw new Error(`Malformed subchannel file "${name}"`);
+    for (let o = 0; o < data.length; o += 15) add(o);
+    return bad;
+  }
+  if (data.length < 4 || data[0] !== 0x53 || data[1] !== 0x42 || data[2] !== 0x49 || data[3] !== 0) {
+    throw new Error(`"${name}" is not an SBI file`);
+  }
+  for (let o = 4; o + 4 <= data.length; ) {
+    const size = data[o + 3] === 1 ? 10 : data[o + 3] === 2 || data[o + 3] === 3 ? 3 : -1;
+    if (size < 0 || o + 4 + size > data.length) throw new Error(`Malformed subchannel file "${name}"`);
+    add(o);
+    o += 4 + size;
+  }
+  return bad;
+}
+
+/** Mounts a disc from a cue sheet with its images, or a single image; an .sbi/.lsd file may accompany it. */
+export function loadDisc(all: { name: string; data: Uint8Array }[]): Disc {
+  const subQ = all.find((f) => SUBQ_FILE.test(f.name));
+  const disc = loadImage(all.filter((f) => !SUBQ_FILE.test(f.name)));
+  if (subQ) disc.badSubQ = parseSubQFile(subQ.name, subQ.data);
+  return disc;
+}
+
+function loadImage(files: { name: string; data: Uint8Array }[]): Disc {
   const cue = files.find((f) => /\.cue$/i.test(f.name));
   if (cue) {
     return loadCueDisc(cue, files.filter((f) => f !== cue));

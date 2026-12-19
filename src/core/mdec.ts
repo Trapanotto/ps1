@@ -1,16 +1,19 @@
 /**
  * MDEC: macroblock decoder (RLE + dequantisation + IDCT + YUV->RGB).
  *
- * Arithmetic (pinned down against the ps1-tests mdec/frame 15/24-bit VRAM dumps and the
- * mdec/4bit, mdec/8bit hex dumps from a real console):
- *  - dequantisation keeps 4 fractional bits: DC = c*q[0] << 4, AC = ((c*q[k]*qscale) >> 3) << 4,
- *    then -8 for positive / +8 for negative non-zero values (half a unit towards zero),
- *    saturated to -0x4000..0x3fff; qscale 0 stores c*2 << 4 without zig-zag;
- *  - the IDCT uses the upper 13 bits of the scale table (scale >> 3); the first pass runs over the
- *    columns and truncates (>> 14), the second pass over the rows rounds (+0x8000 >> 16); the
- *    result is taken as 9-bit signed and saturated to -128..127.
- *    This model is close but NOT bit-exact (about 1 in 7 luma samples of a natural image is off
- *    by one): the hardware rounding inside the IDCT is still unknown.
+ * Arithmetic (bit-exact against the ps1-tests mdec/frame 15/24-bit VRAM dumps, the mdec/4bit,
+ * mdec/8bit hex dumps and the mdec/step-by-step-log pixel dump from a real console):
+ *  - dequantisation yields 12-bit coefficients with one fractional bit: p = c*q[k]*qscale (AC) or
+ *    c*q[0]*8 (DC); value = p >> 2, made odd towards zero when even and non-zero (MPEG-style
+ *    mismatch control), saturated to -0x800..0x7ff; qscale 0 stores c*4 without zig-zag
+ *    (not covered by the hardware tests). Established by least-squares fitting the effective
+ *    coefficient values of sparse blocks of mdec/frame.
+ *  - the IDCT datapath follows the published die analysis of the chip (13x12-bit multipliers,
+ *    17-bit accumulators): pass 1 over the columns multiplies with the upper 13 bits of the scale
+ *    table, floors every product (>> 7), keeps the upper 13 bits of the 17-bit sum (>> 4); pass 2
+ *    over the rows multiplies with the upper 12 bits of the table, floors every product (>> 7)
+ *    and keeps the upper 10 bits of the 17-bit sum (>> 7); the final stage halves rounding up
+ *    ((v + 1) >> 1) and saturates to -128..127. No other rounding anywhere.
  *  - colour: R = Y + ((359*Cr + 0x80) >> 8), G = Y + ((-88*Cb & ~0x1f) + (-183*Cr & ~7) + 0x80) >> 8,
  *    B = Y + ((454*Cb + 0x80) >> 8), saturated to -128..127 (+128 when unsigned). 15-bit output
  *    rounds once from the unrounded sum: (Y*256 + term + 0x8000 + 0x400) >> 11, saturated to 31.
@@ -86,8 +89,10 @@ export class Mdec implements MmioDevice, DmaPort {
   readonly qtC = new Uint8Array(64);
   /** IDCT scale table (64 signed halfwords). */
   readonly scale = new Int16Array(64);
-  /** Upper 13 bits of the scale table, as used by the IDCT. */
+  /** Upper 13 bits of the scale table (IDCT pass 1). */
   private readonly mat = new Int32Array(64);
+  /** Upper 12 bits of the scale table (IDCT pass 2). */
+  private readonly mat2 = new Int32Array(64);
 
   // control / status
   private depth = 0; // 0=4bit 1=8bit 2=24bit 3=15bit
@@ -160,6 +165,7 @@ export class Mdec implements MmioDevice, DmaPort {
     this.qtC.fill(0);
     this.scale.fill(0);
     this.mat.fill(0);
+    this.mat2.fill(0);
     this.emptyLagUntil = 0;
   }
 
@@ -348,7 +354,12 @@ export class Mdec implements MmioDevice, DmaPort {
     }
     this.lowField = (--this.remaining - 1) & 0xffff;
     if (this.remaining <= 0) {
-      if (this.state === ST_SCALE) for (let i = 0; i < 64; i++) this.mat[i] = this.scale[i] >> 3;
+      if (this.state === ST_SCALE) {
+        for (let i = 0; i < 64; i++) {
+          this.mat[i] = this.scale[i] >> 3;
+          this.mat2[i] = this.scale[i] >> 4;
+        }
+      }
       this.state = ST_IDLE;
       this.remaining = 0;
       this.inAvail = this.inCount; // last word received: the partial group becomes visible
@@ -489,12 +500,20 @@ export class Mdec implements MmioDevice, DmaPort {
     }
   }
 
-  private store(idx: number, ci: number, v: number): void {
+  /**
+   * Stores a 12-bit coefficient (one fractional bit). p is the raw product c*q*qscale (AC) or
+   * c*q*8 (DC): the value is p >> 2, made odd towards zero when even and non-zero.
+   * qscale 0 stores c*4 unchanged in stream (non-zig-zag) order.
+   */
+  private store(idx: number, ci: number, p: number): void {
     let t: number;
-    if (this.qs === 0) t = ci * 32;
-    else t = v * 16 + (ci === 0 ? 0 : ci < 0 ? 8 : -8);
-    if (t < -0x4000) t = -0x4000;
-    else if (t > 0x3fff) t = 0x3fff;
+    if (this.qs === 0) t = ci * 4;
+    else {
+      t = p >> 2;
+      if ((t & 1) === 0 && t !== 0) t += t < 0 ? 1 : -1;
+    }
+    if (t < -0x800) t = -0x800;
+    else if (t > 0x7ff) t = 0x7ff;
     this.coef[this.qs === 0 ? idx : ZIGZAG[idx]] = t;
   }
 
@@ -506,14 +525,14 @@ export class Mdec implements MmioDevice, DmaPort {
       this.curQt = !this.mono && this.rleIdx < B_Y1 ? this.qtC : this.qtY;
       const ci = signed10(h);
       this.k = 0;
-      this.store(0, ci, ci * this.curQt[0]);
+      this.store(0, ci, ci * this.curQt[0] * 8);
       this.rleActive = true;
       return;
     }
     this.k += ((h >> 10) & 0x3f) + 1;
     if (this.k <= 63) {
       const ci = signed10(h);
-      this.store(this.k, ci, (ci * this.curQt[this.k] * this.qs) >> 3);
+      this.store(this.k, ci, ci * this.curQt[this.k] * this.qs);
     }
     if (this.k >= 63) {
       this.rleActive = false;
@@ -525,22 +544,27 @@ export class Mdec implements MmioDevice, DmaPort {
   private idct(): void {
     const c = this.coef;
     const t = this.tmp;
-    const m = this.mat;
-    // Pass 1: columns (vertical frequencies), truncated.
+    const m1 = this.mat;
+    const m2 = this.mat2;
+    // Pass 1: columns (vertical frequencies). 12-bit coefficient x 13-bit table, each product
+    // floored to drop 7 bits, 17-bit sum, upper 13 bits kept.
     for (let x = 0; x < 8; x++) {
       for (let y = 0; y < 8; y++) {
         let sum = 0;
-        for (let v = 0; v < 8; v++) sum += c[v * 8 + x] * m[v * 8 + y];
-        t[y * 8 + x] = sum >> 14;
+        for (let v = 0; v < 8; v++) sum += (c[v * 8 + x] * m1[v * 8 + y]) >> 7;
+        t[y * 8 + x] = ((sum << 15) >> 15) >> 4;
       }
     }
-    // Pass 2: rows (horizontal frequencies), rounded.
+    // Pass 2: rows (horizontal frequencies). 13-bit value x 12-bit table, products floored
+    // (>> 7), 17-bit sum, upper 10 bits kept; then halved rounding up and saturated.
     const o = this.buf;
     for (let y = 0; y < 8; y++) {
       for (let x = 0; x < 8; x++) {
         let sum = 0;
-        for (let u = 0; u < 8; u++) sum += t[y * 8 + u] * m[u * 8 + x];
-        o[y * 8 + x] = sat8((sum + 0x8000) >> 16);
+        for (let u = 0; u < 8; u++) sum += (t[y * 8 + u] * m2[u * 8 + x]) >> 7;
+        const v10 = ((sum << 15) >> 15) >> 7;
+        const v = (v10 + 1) >> 1;
+        o[y * 8 + x] = v < -128 ? -128 : v > 127 ? 127 : v;
       }
     }
   }

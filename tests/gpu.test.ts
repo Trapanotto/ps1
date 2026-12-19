@@ -226,6 +226,23 @@ describe('GPU timing', () => {
     expect(f.blank).toBe(false);
     expect(out[0]).toBe(0xff0000ff);
   });
+
+  it('centres the 224-line PAL range 0x33..0x113 in the 256-line frame', () => {
+    const { gpu } = make();
+    gpu.write(GP1, 4, 0x03000000);
+    gpu.write(GP1, 4, 0x08000009); // 320 wide, PAL
+    gpu.write(GP1, 4, 0x06000000 | 0x270 | (0xc70 << 12));
+    gpu.write(GP1, 4, 0x07000000 | 0x33 | (0x113 << 10));
+    for (let i = 0; i < 320 * 256; i++) gpu.vram[(i >> 8) * 1024 + (i & 255)] = 0x001f;
+    const out = new Uint32Array(640 * 512);
+    const f = gpu.renderFrame(out);
+    expect([f.width, f.height]).toEqual([320, 256]);
+    const rowSet = (y: number) => out[y * 320 + 160] === 0xff0000ff;
+    expect(rowSet(15)).toBe(false);
+    expect(rowSet(16)).toBe(true);
+    expect(rowSet(239)).toBe(true);
+    expect(rowSet(240)).toBe(false);
+  });
 });
 
 describe('GPU hardware quirks', () => {
@@ -268,5 +285,70 @@ describe('GPU hardware quirks', () => {
     expect(gpu.gpuStat() & (1 << 26)).toBe(0);
     sched.now += 100000;
     expect(gpu.gpuStat() & (1 << 26)).not.toBe(0);
+  });
+});
+
+describe('GPU poly-lines', () => {
+  it('an all-zero colour word in a gouraud poly-line keeps the colour latch (last flat poly-line vertex word)', () => {
+    const { gpu } = make();
+    // flat poly-line leaves its last vertex word (colour 0x6400d2) behind
+    w0(gpu, 0xe3000000, 0xe4000000 | (511 << 10) | 1023);
+    w0(gpu, 0x4e0000aa, xy(0xd2, 0x64), xy(0xf2, 0x64), xy(0xf2, 0x84), xy(0xd2, 0x64), 0x55555555);
+    // gouraud poly-line whose last colour word is zero
+    w0(gpu, 0x5c0000ff, xy(10, 10), 0x00ff00, xy(10, 20), 0x000000, xy(20, 20), 0x55555555);
+    // end vertex (20,20) takes the latched colour R=0xd2 (26 in 5 bit), not black
+    expect(gpu.vram[20 * 1024 + 19] & 31).toBeGreaterThan(20);
+  });
+});
+
+describe('GPU DMA / busy timing', () => {
+  it('a DMA burst faster than the CPU->VRAM FIFO drains loses words: the transfer stays open (GPUSTAT.26 = 0)', () => {
+    const fill = (gap: number) => {
+      const { gpu, sched } = make();
+      w0(gpu, 0xa0000000, xy(0, 0), xy(256, 1)); // 128 words
+      for (let i = 0; i < 128; i++) {
+        gpu.dmaWrite(0x7fff7fff);
+        sched.now += gap;
+      }
+      sched.now += 1000;
+      return gpu.gpuStat() & (1 << 26);
+    };
+    expect(fill(1.0625)).toBe(0); // sync mode 0 rate: 128 x (1 - 1.0625/1.25) = 19 > 16 words
+    expect(fill(1.25)).not.toBe(0); // drained as fast as it arrives: complete
+  });
+
+  it('DREQ for an image-data block waits for room in the CPU->VRAM FIFO', () => {
+    const { gpu, sched } = make();
+    w0(gpu, 0xa0000000, xy(0, 0), xy(64, 1));
+    for (let i = 0; i < 16; i++) gpu.dmaWrite(0);
+    expect(gpu.dmaReadyAt(16)).toBeCloseTo(sched.now + 16 * 1.25, 6);
+    expect(gpu.dmaReadyAt(4)).toBeCloseTo(sched.now + 4 * 1.25, 6);
+  });
+
+  it('GPUSTAT.28 is 0 while a command executes', () => {
+    const { gpu, sched } = make();
+    expect(gpu.gpuStat() & (1 << 28)).not.toBe(0);
+    w0(gpu, 0x02000000, xy(0, 0), xy(320, 240));
+    expect(gpu.gpuStat() & (1 << 28)).toBe(0);
+    sched.now += 10000;
+    expect(gpu.gpuStat() & (1 << 28)).not.toBe(0);
+  });
+
+  it('320x240 draw times match gpu/bandwidth (GPU ticks x 7/11 CPU clks)', () => {
+    const busy = (...words: number[]) => {
+      const { gpu, sched } = make();
+      w0(gpu, 0xe3000000, 0xe4000000 | (511 << 10) | 1023);
+      const t0 = sched.now;
+      w0(gpu, ...words);
+      let t = t0;
+      while (!(gpu.gpuStat() & (1 << 26))) sched.now = ++t;
+      return ((t - t0) * 11) / 7;
+    };
+    // flat rectangle: 46 + 240 x 7.8 + 76800 x 0.8114
+    expect(busy(0x60000000, xy(0, 0), xy(320, 240))).toBeCloseTo(64235, -1);
+    // flat quad: 46 + 479 spans x 4.09 + 76800 x 0.8226
+    expect(busy(0x28000000, xy(0, 0), xy(320, 0), xy(0, 240), xy(320, 240))).toBeCloseTo(65181, -1);
+    // fill: 46 + 240 x (320/8 + 0.525)
+    expect(busy(0x02000000, xy(0, 0), xy(320, 240))).toBeCloseTo(9772, -1);
   });
 });

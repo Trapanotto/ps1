@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Scheduler } from '../src/core/scheduler';
 import { Interrupts } from '../src/core/irq';
-import { CD_FIRST_DELAY, CD_IRQ_DELAY, PAUSE_FIRST_DELAY, READ_FIRST_DELAY, CD_SECTOR_1X, CD_SECTOR_2X, Cdrom } from '../src/core/cdrom';
+import { CD_FIRST_DELAY, GETSTAT_FIRST_DELAY, CD_IRQ_DELAY, PAUSE_FIRST_DELAY, READ_FIRST_DELAY, CD_SECTOR_1X, CD_SECTOR_2X, Cdrom } from '../src/core/cdrom';
 import { Irq } from '../src/core/types';
 import type { Disc } from '../src/core/types';
 
@@ -85,10 +85,10 @@ describe('Cdrom command timing', () => {
     const { sched, irq, runTo, cmd, flag, resp } = setup();
     const t0 = sched.now;
     cmd(0x01);
-    runTo(t0 + CD_FIRST_DELAY - 1);
+    runTo(t0 + GETSTAT_FIRST_DELAY - 1);
     expect(flag()).toBe(0);
     expect(irq.stat & (1 << Irq.CDROM)).toBe(0);
-    runTo(t0 + CD_FIRST_DELAY);
+    runTo(t0 + GETSTAT_FIRST_DELAY);
     expect(flag()).toBe(3);
     expect(irq.stat & (1 << Irq.CDROM)).not.toBe(0);
     expect(resp()).toEqual([0x02]);
@@ -235,6 +235,22 @@ describe('Cdrom reading', () => {
     const [ty2, r2] = t.nextInt();
     expect(ty2).toBe(2);
     expect(r2).toEqual([0x02]);
+  });
+
+  it('GetLocP keeps the last good position on a sector with corrupted subchannel Q (LibCrypt)', () => {
+    const disc = makeDisc(dataSector, 1000);
+    disc.badSubQ = new Set([1008, 1007]); // the seek below lands on LBA 1008
+    const t = setup(disc);
+    t.cmd(0x02, 0x00, 0x15, 0x30);
+    t.nextInt();
+    t.ack();
+    t.cmd(0x16);
+    t.nextInt();
+    t.ack();
+    expect(t.nextInt()[0]).toBe(2);
+    t.ack();
+    t.cmd(0x11);
+    expect(t.nextInt()[1]).toEqual([0x02, 0x01, 0x00, 0x00, 0x06, 0x00, 0x15, 0x31]);
   });
 
   it('GetLocP reports track-relative and absolute position', () => {

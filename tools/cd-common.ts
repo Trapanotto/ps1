@@ -66,6 +66,10 @@ export interface RunOptions {
   onStart?: () => void;
   /** Called for each completed TTY line (without the newline and CR). */
   onLine?: (line: string) => void;
+  /** Called after every frame; return true to stop. */
+  onFrame?: (frame: number) => boolean | void;
+  /** Frames of TTY silence (after something was printed) that end the run; default 180, 0 = never. */
+  silenceFrames?: number;
 }
 
 /**
@@ -108,7 +112,9 @@ export function runExe(psx: Psx, exe: PsxExe, opts: RunOptions): ExeRun {
       else psx.cdrom.closeLid();
       lid.pending = null;
     }
-    if (lastOut >= 0 && frame - lastOut > 180) break;
+    if (opts.onFrame?.(frame)) break;
+    const silence = opts.silenceFrames ?? 180;
+    if (silence > 0 && lastOut >= 0 && frame - lastOut > silence) break;
   }
   return { log, frames: frame };
 }

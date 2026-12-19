@@ -112,6 +112,11 @@ export interface Disc {
    * Pregap / out-of-range sectors are zero-filled and return false.
    */
   readSector(lba: number, out: Uint8Array): boolean;
+  /**
+   * LBAs whose subchannel Q fails its checksum on the original disc (from an .sbi/.lsd file).
+   * The drive does not update its position from such a sector; LibCrypt-protected games test for that.
+   */
+  badSubQ?: Set<number>;
 }
 
 /** Digital pad button bits (1 = pressed). Same bit order as the pad's wire format. */

@@ -3,7 +3,7 @@
  * Prints mean and worst frame time per slice of N frames. Cross/Start are tapped
  * between frames A and B only, so the race is not paused by later presses.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { Psx } from '../src/core/psx';
 import { loadDisc } from '../src/core/disc';
@@ -27,6 +27,10 @@ const psx = new Psx(new Uint8Array(readFileSync(biosFile)), { push() {} });
 const text = readFileSync(cue, 'utf8');
 const list = [{ name: basename(cue), data: new Uint8Array(readFileSync(cue)) }];
 for (const m of text.matchAll(/FILE\s+"([^"]+)"/gi)) list.push({ name: m[1], data: new Uint8Array(readFileSync(join(dirname(cue), m[1]))) });
+for (const ext of ['.sbi', '.lsd']) {
+  const f = cue.replace(/\.cue$/i, ext);
+  if (existsSync(f)) list.push({ name: basename(f), data: new Uint8Array(readFileSync(f)) });
+}
 psx.insertDisc(loadDisc(list));
 psx.reset();
 if (analogAt >= 0) psx.pads[0].analog = true;

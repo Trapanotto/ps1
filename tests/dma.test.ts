@@ -59,7 +59,9 @@ describe('DMA', () => {
     expect(ram32[0x100 >> 2]).toBe(0x00ffffff);
     expect(dma.read(CH(6, 8), 4)).toBe(0x00000002);
     expect(dma.read(CH(6, 0), 4)).toBe(0x10c); // MADR unchanged in sync mode 0
-    expect(sched.now).toBe(4); // 4 * 1.0625 cycles, fraction carried
+    // The burst holds the bus for 4 * 1.0625 cycles (fraction carried); the CPU keeps its time.
+    expect(sched.now).toBe(0);
+    expect(dma.holdUntil).toBe(4);
   });
 
   it('OTC CHCR write mask', () => {
@@ -115,7 +117,7 @@ describe('DMA', () => {
     expect(dma.read(CH(4, 0), 4)).toBe(0x1080);
     expect(dma.read(CH(4, 4), 4)).toBe(8);
     // 32 words at 0x420/256 clks plus 3 gaps of 10 clks between the 4 blocks
-    expect(sched.now).toBe(Math.floor((32 * 0x420) / 256) + 3 * 10);
+    expect(dma.holdUntil).toBe(Math.floor((32 * 0x420) / 256) + 3 * 10);
   });
 
   it('device to RAM, backwards step', () => {
@@ -136,7 +138,7 @@ describe('DMA', () => {
     dma.write(CH(6, 4), 4, 256);
     sched.now = 1000;
     dma.write(CH(6, 8), 4, 0x11000002);
-    expect(sched.now).toBe(1000 + 0x110);
+    expect(dma.holdUntil).toBe(1000 + 0x110);
     expect(dmaIrqs).toEqual([1000 + 0x110]);
     expect(dma.read(DICR, 4) >>> 0).toBe(0xc0c00000);
     // second completion while bit 31 is still set: no new edge
@@ -161,8 +163,8 @@ describe('DMA', () => {
     expect(dma.read(DICR, 4) >>> 0).toBe(0xc0c0003f);
   });
 
-  it('yields to due events and completes at the exact cycle', () => {
-    const { dma, dmaIrqs, sched, runTo } = setup();
+  it('dispatches events due inside a unit and completes at the exact cycle', () => {
+    const { dma, dmaIrqs, sched } = setup();
     const fired: number[] = [];
     const ev = sched.register('other', () => fired.push(sched.now));
     sched.scheduleAt(ev, 1100);
@@ -172,15 +174,13 @@ describe('DMA', () => {
     dma.write(CH(6, 4), 4, 256);
     sched.now = 1000;
     dma.write(CH(6, 8), 4, 0x11000002);
-    // stopped at the first word boundary >= 1100, CPU must not run
-    expect(sched.now).toBeGreaterThanOrEqual(1100);
-    expect(sched.now).toBeLessThan(1102);
-    expect(sched.next).toBeLessThanOrEqual(sched.now);
-    expect(dma.read(CH(6, 8), 4) & 0x01000000).toBe(0x01000000);
-    runTo(sched.now); // CPU loop: dispatch due events
+    // the event fired at its time inside the burst (at most one word late)
     expect(fired.length).toBe(1);
-    expect(fired[0]).toBeLessThanOrEqual(1102); // at most one forced word late
-    expect(sched.now).toBe(1000 + 0x110);
+    expect(fired[0]).toBeGreaterThanOrEqual(1100);
+    expect(fired[0]).toBeLessThan(1102);
+    // the CPU is still at its own time; the bus is the DMA's until the burst ends
+    expect(sched.now).toBe(1000);
+    expect(dma.holdUntil).toBe(1000 + 0x110);
     expect(dmaIrqs).toEqual([1000 + 0x110]);
     expect(dma.read(CH(6, 8), 4) & 0x01000000).toBe(0);
   });
@@ -206,7 +206,7 @@ describe('DMA', () => {
     dma.write(CH(2, 4), 4, 8);
     // DMA window 1 word, CPU window 128 clks -> 32 clks
     dma.write(CH(2, 8), 4, 0x01000101 | (0 << 16) | (7 << 20));
-    expect(sched.next - sched.now).toBe(32 + 6);
+    expect(sched.next - dma.holdUntil).toBe(32 + 6);
   });
 
   it('chopping lets the CPU run between windows', () => {
@@ -218,11 +218,57 @@ describe('DMA', () => {
     dma.write(CH(4, 8), 4, 0x11000101 | (1 << 16) | (4 << 20));
     expect(dma.read(CH(4, 8), 4) & 0x01000000).toBe(0x01000000);
     expect(dma.read(CH(4, 0), 4)).toBe(0x108);
-    const t0 = sched.now;
+    const t0 = dma.holdUntil;
     expect(sched.next).toBe(t0 + 16 + 6); // CPU window + re-arbitration
+    expect(dma.reqAt).toBe(t0 + 16 + 6);
     runTo(t0 + 200);
     expect(dma.read(CH(4, 8), 4) & 0x01000000).toBe(0);
     expect(dma.read(CH(4, 0), 4)).toBe(0x120);
     void ram32;
+  });
+  it('VRAM->CPU (GPU to RAM) costs 0.5 clk/word more than CPU->VRAM in sync mode 1', () => {
+    const write = setup();
+    write.dma.write(DPCR, 4, 0x07654321 | 0x800);
+    write.dma.write(CH(2, 0), 4, 0x100);
+    write.dma.write(CH(2, 4), 4, (1 << 16) | 16);
+    write.dma.write(CH(2, 8), 4, 0x01000201);
+    const read = setup();
+    read.dma.write(DPCR, 4, 0x07654321 | 0x800);
+    read.dma.write(CH(2, 0), 4, 0x100);
+    read.dma.write(CH(2, 4), 4, (1 << 16) | 16);
+    read.dma.write(CH(2, 8), 4, 0x01000200);
+    expect(write.dma.holdUntil).toBe(17); // 16 x 0x117/256
+    expect(read.dma.holdUntil).toBe(25); // 16 x (0x117 + 129)/256
+  });
+
+  it('GPU sync mode 1: each further 16 words of a block cost one more clk', () => {
+    const run = (bs: number): number => {
+      const { dma } = setup();
+      dma.write(DPCR, 4, 0x07654321 | 0x800);
+      dma.write(CH(2, 0), 4, 0x100);
+      dma.write(CH(2, 4), 4, (1 << 16) | bs);
+      dma.write(CH(2, 8), 4, 0x01000201);
+      return dma.holdUntil;
+    };
+    expect(run(16)).toBe(17); // 16 x 0x117/256
+    expect(run(64)).toBe(Math.floor((64 * 0x117) / 256) + 3);
+  });
+
+  it('linked list: the bus is held for 6.77 clks of nodes at a time, then released', () => {
+    const { dma, ram32, sched, runTo } = setup();
+    // 3000 empty nodes in a chain
+    for (let i = 0; i < 3000; i++) ram32[(0x1000 >> 2) + i] = i === 2999 ? 0x00ffffff : 0x1000 + (i + 1) * 4;
+    dma.write(DPCR, 4, 0x07654321 | 0x800);
+    dma.write(CH(2, 0), 4, 0x1000);
+    dma.write(CH(2, 8), 4, 0x01000401);
+    // 6 one-clk headers fit in the hold window; the bus is released at its end
+    expect(dma.read(CH(2, 0), 4)).toBe(0x1000 + 6 * 4);
+    expect(dma.holdUntil).toBeCloseTo(6.77, 9);
+    expect(dma.reqAt).toBeCloseTo(6.77, 9); // the walk goes on at once
+    expect(sched.now).toBe(0);
+    // nobody else wants the bus: 3000 nodes in 3000 / 6 windows
+    runTo(1e6);
+    expect(dma.read(CH(2, 8), 4) & 0x01000000).toBe(0);
+    expect(dma.holdUntil).toBeCloseTo(499 * 6.77 + 6, 6);
   });
 });
