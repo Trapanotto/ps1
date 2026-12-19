@@ -347,10 +347,10 @@ function runAmidog(exePath: string): void {
         stem === 'psxtest_gte'
           ? [['REG', 0, 4000], ['REG-complex', 1, 4000], ['TIMING', 2, 20000], ['OPCODE', 3, 150000]]
           : stem === 'psxtest_gpu'
-            ? [['REG', 0, 20000], ['IRQ', 1, 20000], ['FBRECT', 2, 20000], ['POLYLINE', 3, 20000], ['TPAGE', 4, 20000], ['MOVE', 5, 20000], ['OFFSET', 9, 20000], ['POSITION', 10, 20000], ['SIZE', 11, 20000], ['AREA', 12, 20000], ['FIFO', 13, 20000], ['INTERLACE', 14, 20000], ['TAG', 16, 20000], ['BLOCK', 17, 20000]]
+            ? [['REG', 0, 20000], ['IRQ', 1, 20000], ['FBRECT', 2, 20000], ['POLYLINE', 3, 20000], ['TPAGE', 4, 20000], ['MOVE', 5, 45000], ['OFFSET', 9, 45000], ['POSITION', 10, 45000], ['SIZE', 11, 45000], ['AREA', 12, 45000], ['FIFO', 13, 20000], ['INTERLACE', 14, 20000], ['TAG', 16, 20000], ['BLOCK', 17, 20000]]
             : [];
       if (stem === 'psxtest_cpx') {
-        const d = drive(bios, bytes, [MENU_WAIT, { k: 'press', mask: PAD.START }, { k: 'stable', n: 150, min: 60, max: 80000 }, { k: 'cap', tag: 'result' }], budget(90000));
+        const d = drive(bios, bytes, [MENU_WAIT, { k: 'press', mask: PAD.START }, { k: 'stable', n: 15000, min: 60, max: 80000 }, { k: 'cap', tag: 'result' }], budget(90000));
         writeFileSync(join(OUT, `amidog_${stem}.log`), d.log);
         const wrong = (d.log.match(/ wanted:/g) ?? []).length;
         const first = d.log.split('\n').find((l) => l.includes(' wanted:'))?.trim().slice(0, 100);

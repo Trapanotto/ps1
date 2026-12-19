@@ -379,8 +379,14 @@ export class Gpu implements MmioDevice, DmaPort {
     // and gpu/bandwidth then shows 400 x (draw time + loop) per line; with it set the draws
     // overlapped the CPU loop through the FIFO and "(semi)" lines diverged by up to 70 hblanks
     // from the identical non-semi ones (hardware: 0-1).
-    const readyRecv = this.mode === MODE_VRAM_WRITE || ((this.mode === MODE_CMD || this.mode === MODE_POLYLINE) && idle);
-    const readyCmd = (this.mode === MODE_CMD || this.mode === MODE_POLYLINE) && idle;
+    // A command that is still missing words (or an open poly-line) is not ready for the next command either
+    // (Amidog psxtest_gpu POLYLINE: bits 26 and 28 read 0 after the first word of a poly-line).
+    // Bit 28 stays set while only the parameters of a not yet started command are missing (psxtest_gpu MOVE:
+    // 1 after the 1st..3rd word of GP0(80h)); an open poly-line is executing, so it reads 0.
+    // A line command counts as executing from its first word (psxtest_gpu POLYLINE: 0 after GP0(48h)).
+    const cmdIdle = this.mode === MODE_CMD && idle && !(this.bufPos > 0 && this.buf[0] >>> 29 === 2);
+    const readyRecv = this.mode === MODE_VRAM_WRITE || cmdIdle;
+    const readyCmd = cmdIdle && this.bufPos === 0;
     const readyRead = this.rdActive && idle;
     if (readyCmd) s |= 1 << 26;
     if (readyRead) s |= 1 << 27;
@@ -475,26 +481,27 @@ export class Gpu implements MmioDevice, DmaPort {
         this.texDisableAllowed = (p & 1) !== 0;
         break;
       case 0x10: {
-        switch (p & 7) {
+        // The info word only replaces the bits it has (20 bits for E2..E4, 22 for E5); the rest of the
+        // GPUREAD latch stays. Types 7/8 and every unused index (bit 3 set: no mirror of 0..7) give 0.
+        const lat = this.gpuReadLatch;
+        switch (p & 15) {
           case 2:
-            this.gpuReadLatch = this.e2;
+            this.gpuReadLatch = ((lat & 0xfff00000) | this.e2) >>> 0;
             break;
           case 3:
-            this.gpuReadLatch = this.e3;
+            this.gpuReadLatch = ((lat & 0xfff00000) | this.e3) >>> 0;
             break;
           case 4:
-            this.gpuReadLatch = this.e4;
+            this.gpuReadLatch = ((lat & 0xfff00000) | this.e4) >>> 0;
             break;
           case 5:
-            this.gpuReadLatch = this.e5;
-            break;
-          case 6:
-            this.gpuReadLatch = 0;
+            this.gpuReadLatch = ((lat & 0xffc00000) | this.e5) >>> 0;
             break;
           case 7:
             this.gpuReadLatch = 2;
             break;
           default:
+            this.gpuReadLatch = 0;
             break;
         }
         break;
@@ -1127,7 +1134,7 @@ export class Gpu implements MmioDevice, DmaPort {
           if (t === 0) continue;
           const semi = baseSemi && (t & 0x8000) !== 0;
           if (raw) {
-            this.plot(x, y, (t & 31) << 3, ((t >> 5) & 31) << 3, ((t >> 10) & 31) << 3, semi);
+            this.plot(x, y, (t & 31) << 3, ((t >> 5) & 31) << 3, ((t >> 10) & 31) << 3, semi, t & 0x8000);
           } else {
             let tr = ((t & 31) * cr) >> 4;
             let tg = (((t >> 5) & 31) * cg) >> 4;
@@ -1135,7 +1142,7 @@ export class Gpu implements MmioDevice, DmaPort {
             if (tr > 255) tr = 255;
             if (tg > 255) tg = 255;
             if (tb > 255) tb = 255;
-            this.plot(x, y, tr, tg, tb, semi);
+            this.plot(x, y, tr, tg, tb, semi, t & 0x8000);
           }
         } else {
           this.plot(x, y, cr, cg, cb, baseSemi);
@@ -1185,8 +1192,11 @@ export class Gpu implements MmioDevice, DmaPort {
     }
   }
 
-  /** Final pixel write: mask check, dither, semi-transparency, mask set. r,g,b are 0..255. */
-  private plot(x: number, y: number, r: number, g: number, b: number, semi: boolean): void {
+  /**
+   * Final pixel write: mask check, dither, semi-transparency, mask set. r,g,b are 0..255.
+   * `m` is the written bit 15 before E6 forcing: the texel's bit 15 for textured pixels, 0 otherwise.
+   */
+  private plot(x: number, y: number, r: number, g: number, b: number, semi: boolean, m = 0): void {
     const vram = this.vram;
     const i = (y << 10) | x;
     const d = vram[i];
@@ -1242,7 +1252,7 @@ export class Gpu implements MmioDevice, DmaPort {
           break;
       }
     }
-    vram[i] = r | (g << 5) | (b << 10) | this.maskOr;
+    vram[i] = r | (g << 5) | (b << 10) | m | this.maskOr;
   }
 
   // ---- rectangles ----
@@ -1308,7 +1318,7 @@ export class Gpu implements MmioDevice, DmaPort {
         if (t === 0) continue;
         const s = semi && (t & 0x8000) !== 0;
         if (raw) {
-          this.plot(px, py, (t & 31) << 3, ((t >> 5) & 31) << 3, ((t >> 10) & 31) << 3, s);
+          this.plot(px, py, (t & 31) << 3, ((t >> 5) & 31) << 3, ((t >> 10) & 31) << 3, s, t & 0x8000);
         } else {
           let tr = ((t & 31) * cr) >> 4;
           let tg = (((t >> 5) & 31) * cg) >> 4;
@@ -1316,7 +1326,7 @@ export class Gpu implements MmioDevice, DmaPort {
           if (tr > 255) tr = 255;
           if (tg > 255) tg = 255;
           if (tb > 255) tb = 255;
-          this.plot(px, py, tr, tg, tb, s);
+          this.plot(px, py, tr, tg, tb, s, t & 0x8000);
         }
       }
     }

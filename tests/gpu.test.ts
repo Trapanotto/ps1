@@ -132,6 +132,27 @@ describe('GPU rasterizer', () => {
     expect(gpu.vram[5 * 1024 + 5]).toBe(0xffff);
   });
 
+  it('textured pixels write the texel bit 15 as mask bit, which a later mask-checked primitive respects', () => {
+    const { gpu } = make();
+    w0(gpu, 0xe3000000, 0xe4000000 | (255 | (255 << 10)));
+    // 15-bit texture at texpage x=64: texel 0 opaque white with STP, texel 1 red without STP
+    gpu.vram[64] = 0xffff;
+    gpu.vram[65] = 0x001f;
+    w0(gpu, 0xe1000100 | 1); // texpage x=64, 15bpp
+    w0(gpu, 0x65000000, xy(10, 10), 0, xy(2, 1)); // raw textured rect 2x1, not semi-transparent
+    expect(gpu.vram[10 * 1024 + 10]).toBe(0xffff);
+    expect(gpu.vram[10 * 1024 + 11]).toBe(0x001f);
+    // untextured pixels never carry a mask bit unless E6 forces it
+    w0(gpu, 0x6000ff00, xy(12, 10), xy(1, 1));
+    expect(gpu.vram[10 * 1024 + 12]).toBe(0x03e0);
+    // mask check: the pixel with the texel-copied mask bit is kept
+    w0(gpu, 0xe6000002);
+    w0(gpu, 0x60ff0000, xy(10, 10), xy(3, 1));
+    expect(gpu.vram[10 * 1024 + 10]).toBe(0xffff);
+    expect(gpu.vram[10 * 1024 + 11]).toBe(0x7c00);
+    expect(gpu.vram[10 * 1024 + 12]).toBe(0x7c00);
+  });
+
   it('gouraud triangle and drawing offset', () => {
     const { gpu } = make();
     w0(gpu, 0xe5000000 | 10 | (20 << 11));
@@ -243,6 +264,24 @@ describe('GPU timing', () => {
     expect(rowSet(239)).toBe(true);
     expect(rowSet(240)).toBe(false);
   });
+
+  it('480-line output only with interlace + 480 lines (GP1(08h) bits 5 and 2), both fields woven from VRAM', () => {
+    const { gpu } = make();
+    gpu.write(GP1, 4, 0x03000000);
+    gpu.write(GP1, 4, 0x06000000 | 0x260 | (0xc60 << 12));
+    gpu.write(GP1, 4, 0x07000000 | 0x10 | (0x100 << 10)); // NTSC lines 16..256 = whole 240-line frame
+    for (let y = 0; y < 512; y++) gpu.vram[y * 1024] = y & 1 ? 0x03e0 : 0x001f; // even rows red, odd green
+    const out = new Uint32Array(640 * 512);
+    gpu.write(GP1, 4, 0x08000027); // 640, 480 lines, interlace
+    let f = gpu.renderFrame(out);
+    expect([f.width, f.height]).toEqual([640, 480]);
+    expect(out[0]).toBe(0xff0000ff);
+    expect(out[640]).toBe(0xff00ff00);
+    expect(out[479 * 640]).toBe(0xff00ff00);
+    gpu.write(GP1, 4, 0x08000007); // 480-line bit without interlace: 240 lines
+    f = gpu.renderFrame(out);
+    expect([f.width, f.height]).toEqual([640, 240]);
+  });
 });
 
 describe('GPU hardware quirks', () => {
@@ -350,5 +389,79 @@ describe('GPU DMA / busy timing', () => {
     expect(busy(0x28000000, xy(0, 0), xy(320, 0), xy(0, 240), xy(320, 240))).toBeCloseTo(65181, -1);
     // fill: 46 + 240 x (320/8 + 0.525)
     expect(busy(0x02000000, xy(0, 0), xy(320, 240))).toBeCloseTo(9772, -1);
+  });
+});
+
+describe('GPU register level (Amidog psxtest_gpu)', () => {
+  const rd = (g: Gpu) => g.read(GP0, 4) >>> 0;
+  const stat = (g: Gpu) => g.read(GP1, 4) >>> 0;
+  const info = (g: Gpu, n: number) => g.write(GP1, 4, 0x10000000 | n);
+  const latch = (g: Gpu, pix: number) => {
+    // VRAM write of one word, then read it back through GPUREAD: the GPUREAD latch now holds it
+    w0(g, 0xa0000000, xy(0, 0), xy(2, 1), pix >>> 0);
+    w0(g, 0xc0000000, xy(0, 0), xy(2, 1));
+    expect(rd(g)).toBe(pix >>> 0);
+  };
+
+  it('GP1(10h) E2..E4 info replaces only its 20 bits of the GPUREAD latch, E5 its 22 bits', () => {
+    const { gpu } = make();
+    w0(gpu, 0xe2000000 | 0x12345, 0xe3000000 | 0xabcde, 0xe4000000 | 0x54321, 0xe5000000 | 0x155555);
+    latch(gpu, 0xffffffff);
+    info(gpu, 2);
+    expect(rd(gpu)).toBe(0xfff12345 >>> 0);
+    latch(gpu, 0xffffffff);
+    info(gpu, 3);
+    expect(rd(gpu)).toBe(0xfffabcde);
+    latch(gpu, 0xffffffff);
+    info(gpu, 4);
+    expect(rd(gpu)).toBe(0xfff54321);
+    latch(gpu, 0xffffffff);
+    info(gpu, 5);
+    expect(rd(gpu)).toBe((0xffc00000 | 0x155555) >>> 0);
+  });
+
+  it('GP1(10h) index uses 4 bits: 7 is the GPU type, 8 and every unused index read 0, 10h..1Fh mirror 0..Fh only for 2..7', () => {
+    const { gpu } = make();
+    w0(gpu, 0xe2000000 | 0x12345);
+    for (const n of [0, 1, 6, 8, 9, 0xa, 0xf, 0x10, 0x18, 0x1f]) {
+      latch(gpu, 0x12345678);
+      info(gpu, n);
+      expect(rd(gpu), `index ${n}`).toBe(0);
+    }
+    for (const n of [7, 0x17]) {
+      latch(gpu, 0x12345678);
+      info(gpu, n);
+      expect(rd(gpu)).toBe(2);
+    }
+    latch(gpu, 0);
+    info(gpu, 0x12);
+    expect(rd(gpu)).toBe(0x12345);
+  });
+
+  it('GPUSTAT bits 26 and 28: not ready after the first word of a poly-line, still not ready while it is open', () => {
+    const { gpu, sched } = make();
+    expect((stat(gpu) >>> 26) & 1).toBe(1);
+    expect((stat(gpu) >>> 28) & 1).toBe(1);
+    w0(gpu, 0x48ffffff); // flat poly-line: waiting for its first two vertices
+    expect((stat(gpu) >>> 26) & 1).toBe(0);
+    expect((stat(gpu) >>> 28) & 1).toBe(0);
+    w0(gpu, xy(0, 0), xy(4, 4)); // line drawn, poly-line stays open for more vertices
+    expect((stat(gpu) >>> 26) & 1).toBe(0);
+    expect((stat(gpu) >>> 28) & 1).toBe(0);
+    w0(gpu, 0x55555555); // terminator
+    sched.now += 100000; // the drawn line has finished
+    expect((stat(gpu) >>> 26) & 1).toBe(1);
+    expect((stat(gpu) >>> 28) & 1).toBe(1);
+  });
+
+  it('GPUSTAT bit 28 stays set while only parameters of a VRAM copy are missing, bit 26 does not', () => {
+    const { gpu } = make();
+    w0(gpu, 0x80000000);
+    expect((stat(gpu) >>> 26) & 1).toBe(0);
+    expect((stat(gpu) >>> 28) & 1).toBe(1);
+    w0(gpu, xy(0, 0), xy(8, 8));
+    expect((stat(gpu) >>> 26) & 1).toBe(0);
+    expect((stat(gpu) >>> 28) & 1).toBe(1);
+    w0(gpu, xy(1, 1)); // 4th word: executes
   });
 });

@@ -473,7 +473,7 @@ describe('COP2 access', () => {
     start(m2, [cop2cmd(1), nop, self, nop]);
     m2.cpu.sr = 0x40000000;
     const noStall = runUntil(m2, PROG + 8);
-    expect(fast - noStall).toBe(16); // 20-cycle command minus the 4-cycle uncached mfc2
+    expect(fast - noStall).toBe(17); // command latency + 1 (a stalled access resumes one cycle after the GTE is done, see psxtest_gte TIMING)
   });
 });
 
@@ -966,5 +966,153 @@ describe('Bus ownership during DMA', () => {
     // 3 fetches per iteration, at least 6 nodes per window between them
     const nodes = (madr(m) - 0x100000) / 4;
     expect(nodes).toBeGreaterThanOrEqual(6 * 300);
+  });
+});
+
+describe('Exception details and hardware breakpoints (Amidog psxtest_cpx)', () => {
+  const handler = [mfc0(26, 13), mfc0(27, 14), mfc0(25, 7), mfc0(24, 6), nop, self, nop];
+  const lwc0 = (rt: number, off: number, base: number) => I(0x30, base, rt, off);
+  const swc1 = (rt: number, off: number, base: number) => I(0x39, base, rt, off);
+  const lh = (rt: number, off: number, base: number) => I(0x21, base, rt, off);
+  const sh = (rt: number, off: number, base: number) => I(0x29, base, rt, off);
+  let m: Machine;
+  beforeEach(() => {
+    m = machine();
+    load(m, 0x80000080, handler);
+    load(m, 0x80000040, [addiu(23, 0, 0x40), ...handler]); // debug vector: marks r23
+  });
+  const code = () => (m.cpu.gpr[26] >>> 2) & 0x1f;
+  const ce = () => (m.cpu.gpr[26] >>> 28) & 3;
+
+  it('CAUSE.CE holds opcode bits 26-27 for address errors (LW 3, SH 1), bus errors leave it 0', () => {
+    start(m, [addiu(1, 0, 0x1002), lw(2, 0, 1), nop, self, nop]);
+    runCycles(m, 200);
+    expect(code()).toBe(4);
+    expect(ce()).toBe(3);
+
+    m = machine();
+    load(m, 0x80000080, handler);
+    start(m, [addiu(1, 0, 0x1001), sh(2, 0, 1), nop, self, nop]);
+    runCycles(m, 200);
+    expect(code()).toBe(5);
+    expect(ce()).toBe(1);
+
+    m = machine();
+    load(m, 0x80000080, handler);
+    start(m, [lui(1, 0x8100), lw(2, 0, 1), nop, self, nop]);
+    runCycles(m, 200);
+    expect(code()).toBe(7);
+    expect(ce()).toBe(0);
+  });
+
+  it('exception in the delay slot of a not-taken branch sets TAR to branch + 8', () => {
+    start(m, [bne(0, 0, 4), syscall, nop, self, nop]);
+    m.cpu.tar = 0x12345678;
+    runCycles(m, 200);
+    expect(m.cpu.gpr[26] >>> 30).toBe(2); // BD, no BT
+    expect(m.cpu.gpr[24]).toBe(PROG + 8);
+  });
+
+  it('an interrupt enabled by MTC0 SR is taken one instruction later', () => {
+    start(m, [addiu(1, 0, 0x101), addiu(3, 0, 0x100), mtc0(3, 13), mtc0(1, 12), addiu(2, 0, 2), addiu(4, 0, 4), self, nop]);
+    runCycles(m, 200);
+    expect(code()).toBe(0);
+    expect(m.cpu.gpr[2]).toBe(2); // the instruction after the MTC0 still runs
+    expect(m.cpu.gpr[4]).toBe(0);
+    expect(m.cpu.gpr[27]).toBe(PROG + 20);
+  });
+
+  it('LWC0/SWC1 with the coprocessor enabled do the word access: AdEL/AdES/DBE', () => {
+    start(m, [addiu(1, 0, 0x1002), lwc0(2, 0, 1), nop, self, nop]);
+    m.cpu.sr = 0x10000000;
+    runCycles(m, 200);
+    expect(code()).toBe(4);
+    expect(m.cpu.badVaddr).toBe(0x1002);
+    expect(ce()).toBe(0);
+
+    m = machine();
+    load(m, 0x80000080, handler);
+    start(m, [addiu(1, 0, 0x1001), swc1(2, 0, 1), nop, self, nop]);
+    m.cpu.sr = 0x20000000;
+    runCycles(m, 200);
+    expect(code()).toBe(5);
+    expect(ce()).toBe(1);
+
+    m = machine();
+    load(m, 0x80000080, handler);
+    start(m, [lui(1, 0x4000), lwc0(2, 0, 1), nop, self, nop]);
+    m.cpu.sr = 0x10000000;
+    runCycles(m, 200);
+    expect(code()).toBe(7);
+  });
+
+  /** Arms a data breakpoint on BDA with mask BDAM and DCIC `dcic`, then runs `body`. */
+  const dataBreak = (dcic: number, bda: number, bdam: number, body: number[]) => {
+    start(m, body);
+    m.cpu.writeCop0(5, bda);
+    m.cpu.writeCop0(9, bdam);
+    m.cpu.writeCop0(7, dcic);
+    runCycles(m, 300);
+  };
+
+  it('data read breakpoint: BP exception at 80000040h with DCIC status 0Dh, before the bus access', () => {
+    dataBreak(0xe6800000, 0x40001000, 0xffffffff, [lui(1, 0x4000), lw(2, 0x1000, 1), addiu(3, 0, 3), self, nop]);
+    expect(m.cpu.gpr[23]).toBe(0x40);
+    expect(code()).toBe(9);
+    expect(ce()).toBe(0);
+    expect(m.cpu.gpr[27]).toBe(PROG + 4);
+    expect(m.cpu.gpr[25] & 0x3f).toBe(0x0d);
+    expect(m.cpu.gpr[3]).toBe(0);
+  });
+
+  it('data breakpoint without DCIC bit 31 only sets the status bits; writes need DCIC bit 27', () => {
+    dataBreak(0x2a800000, 0x80002000, 0xfffffff0, [lui(1, 0x8000), addiu(2, 0, 7), sw(2, 0x2004, 1), lw(3, 0x2004, 1), self, nop]);
+    expect(m.cpu.gpr[23]).toBe(0);
+    expect(peek32(m, 0x2004)).toBe(7);
+    expect(m.cpu.dcic & 0x3f).toBe(0x15); // the load does not hit: reads are not enabled
+  });
+
+  it('a misaligned access raises AdEL even with a matching data breakpoint, which still sets the status', () => {
+    dataBreak(0xe6800000, 0x80002000, 0xfffffff0, [lui(1, 0x8000), lh(2, 0x2001, 1), nop, self, nop]);
+    expect(m.cpu.gpr[23]).toBe(0);
+    expect(code()).toBe(4);
+    expect(m.cpu.gpr[25] & 0x3f).toBe(0x0d);
+  });
+
+  it('DCIC bit 30 arms addresses below 80000000h, bit 29 the ones above', () => {
+    // bit 29 only: a trap-enabled match at a KUSEG address neither traps nor sets the status
+    dataBreak(0xa6800000, 0x00002000, 0xffffffff, [lw(2, 0x2000, 0), nop, self, nop]);
+    expect(m.cpu.gpr[23]).toBe(0);
+    expect(m.cpu.dcic & 0x3f).toBe(0);
+    m = machine();
+    load(m, 0x80000040, [addiu(23, 0, 0x40), ...handler]);
+    dataBreak(0xc6800000, 0x00002000, 0xffffffff, [lw(2, 0x2000, 0), nop, self, nop]);
+    expect(m.cpu.gpr[23]).toBe(0x40);
+  });
+
+  it('LWL compares the word address, LWR the byte address', () => {
+    dataBreak(0xe6800000, 0x80002001, 0xffffffff, [lui(1, 0x8000), lwl(2, 0x2001, 1), lwr(3, 0x2001, 1), nop, self, nop]);
+    expect(m.cpu.gpr[23]).toBe(0x40);
+    expect(m.cpu.gpr[27]).toBe(PROG + 8); // the LWR
+  });
+
+  it('MFC0 of an unimplemented register (r0) is a reserved instruction', () => {
+    start(m, [mfc0(2, 0), nop, self, nop]);
+    runCycles(m, 200);
+    expect(code()).toBe(10);
+  });
+
+  it('execution breakpoint: BP at 80000040h with DCIC status 03h, EPC = the instruction', () => {
+    start(m, [addiu(1, 0, 1), addiu(2, 0, 2), addiu(3, 0, 3), self, nop]);
+    m.cpu.writeCop0(3, PROG + 4);
+    m.cpu.writeCop0(11, 0xffffffff);
+    m.cpu.writeCop0(7, 0xe1800000);
+    runCycles(m, 200);
+    expect(m.cpu.gpr[23]).toBe(0x40);
+    expect(code()).toBe(9);
+    expect(m.cpu.gpr[27]).toBe(PROG + 4);
+    expect(m.cpu.gpr[1]).toBe(1);
+    expect(m.cpu.gpr[2]).toBe(0);
+    expect(m.cpu.gpr[25] & 0x3f).toBe(0x03);
   });
 });

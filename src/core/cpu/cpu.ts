@@ -27,15 +27,32 @@
  *    cycles; MFHI/MFLO stall until the result is ready. Starting a new
  *    mult/div while one is running is not stalled (like DuckStation).
  *  - GTE commands run in parallel with the CPU: `gte.execute` returns the
- *    command latency, any following COP2 access or command stalls until the
- *    GTE is done (DuckStation's model). This is equivalent to adding the
- *    cycles to sched.now whenever the next GTE access comes sooner.
+ *    command latency; a following COP2 access or command that arrives before it
+ *    is done resumes one cycle after it (an access exactly at the end does not
+ *    stall; fitted to Amidog psxtest_gte TIMING, whose expected values are exact).
  *  - Coprocessors (ps1-tests cpu/cop): COP0 register moves work in kernel
  *    mode regardless of CU0, COP0 commands other than RFE are ignored,
- *    LWCn/SWCn raise CpU whenever CUn is clear (COP0 included) and are
- *    otherwise no-ops except for COP2.
+ *    LWCn/SWCn raise CpU whenever CUn is clear (COP0 included). With CUn set,
+ *    LWC0/1/3 and SWC0/1/3 still do the word access like LW/SW (address error,
+ *    bus error, data breakpoint; the loaded word is dropped, SWC stores 0, the
+ *    data a missing coprocessor drives is unknown) (Amidog psxtest_cpx).
+ *  - Exceptions (Amidog psxtest_cpx): CAUSE.CE (bits 28-29) receives opcode
+ *    bits 26-27 of the faulting instruction for address errors, CpU, RI, Ov
+ *    etc., not only CpU (0 for bus errors, fetch errors, interrupts and debug
+ *    breaks). MFC0 of the unimplemented r0-r2, r4, r10 raises RI. In a branch delay slot
+ *    TAR receives the address the branch continues at (target, or branch + 8
+ *    when not taken). An interrupt enabled by an MTC0 to SR is taken after one
+ *    more instruction.
+ *  - Hardware breakpoints (DCIC bit 23 = enable; bit 24 + BPC/BPCM execution,
+ *    bit 25 + BDA/BDAM data with bit 26 read / bit 27 write): a hit sets the
+ *    DCIC status bits (0 any, 1 code, 2 data, 3 read, 4 write); with DCIC bit 31
+ *    it also raises a BP exception (CE 0) at 80000040h (BFC00140h with BEV).
+ *    DCIC bit 30 arms addresses below 80000000h, bit 29 the ones above (see
+ *    breakHit). Address errors win over the break (the status bits are still
+ *    set); the break wins over bus errors (checked before the access). LWL/SWL
+ *    compare the word address. Jump breaks (bit 28) are not modelled.
  *  - Not modelled: write queue stalls, load-use interlocks beyond the access
- *    latency, hardware breakpoints (DCIC registers are storage only).
+ *    latency.
  */
 import type { Scheduler } from '../scheduler';
 import type { Interrupts } from '../irq';
@@ -122,6 +139,12 @@ export class Cpu {
   private nldVal = 0;
   private muldivReady = 0;
   private gteReady = 0;
+  /** An MTC0 to SR made an interrupt pending: execute one more instruction before taking it. */
+  private irqHold = false;
+  /** Execution breakpoint armed (DCIC bits 23 and 24). */
+  private ibrk = false;
+  /** Data breakpoint armed (DCIC bits 23 and 25): bit 0 = on reads (DCIC 26), bit 1 = on writes (DCIC 27). */
+  private dbrk = 0;
 
   private readonly sched: Scheduler;
   private readonly bus: Bus;
@@ -143,6 +166,8 @@ export class Cpu {
     this.epc = 0;
     this.badVaddr = 0;
     this.bpc = this.bda = this.tar = this.dcic = this.bdam = this.bpcm = 0;
+    this.irqHold = this.ibrk = false;
+    this.dbrk = 0;
     this.icacheTag.fill(-1);
     this.icacheData.fill(0);
     this.ldReg = this.ldVal = this.nldReg = this.nldVal = 0;
@@ -171,8 +196,11 @@ export class Cpu {
     while (sched.now < sched.next) {
       // ---- interrupts (CAUSE bit 10 follows the interrupt controller line live)
       if ((this.sr & 1) !== 0 && ((this.cause & 0x300) | (this.irq.line ? 0x400 : 0)) & this.sr & 0x700) {
-        this.interrupt();
-        continue;
+        if (!this.irqHold) {
+          this.interrupt();
+          continue;
+        }
+        this.irqHold = false;
       }
 
       let pc = this.pc;
@@ -194,10 +222,12 @@ export class Cpu {
       // ---- fetch
       const seg = pc >>> 29;
       if ((pc & 3) !== 0 || (seg >= 4 && (this.sr & 2) !== 0)) {
+        if (this.ibrk) this.execBreak(pc, false);
         this.badVaddr = pc;
         this.exception(EXC_ADEL, 0);
         continue;
       }
+      if (this.ibrk && this.execBreak(pc, true)) continue;
       const phys = (pc & SEG[seg]) | 0;
       let instr: number;
       if (seg <= 4) {
@@ -267,10 +297,10 @@ export class Cpu {
               wv = pc + 8;
               break;
             case 0x0c: // SYSCALL
-              this.exception(EXC_SYS, 0);
+              this.exception(EXC_SYS, instr);
               continue;
             case 0x0d: // BREAK
-              this.exception(EXC_BP, 0);
+              this.exception(EXC_BP, instr);
               continue;
             case 0x10: // MFHI
               if (sched.now < this.muldivReady) sched.now = this.muldivReady;
@@ -343,7 +373,7 @@ export class Cpu {
               const b = gpr[rt] | 0;
               const r = (a + b) | 0;
               if (((a ^ r) & (b ^ r)) < 0) {
-                this.exception(EXC_OV, 0);
+                this.exception(EXC_OV, instr);
                 continue;
               }
               wr = rd;
@@ -360,7 +390,7 @@ export class Cpu {
               const b = gpr[rt] | 0;
               const r = (a - b) | 0;
               if (((a ^ b) & (a ^ r)) < 0) {
-                this.exception(EXC_OV, 0);
+                this.exception(EXC_OV, instr);
                 continue;
               }
               wr = rd;
@@ -396,7 +426,7 @@ export class Cpu {
               wv = gpr[rs] < gpr[rt] ? 1 : 0;
               break;
             default:
-              this.exception(EXC_RI, 0);
+              this.exception(EXC_RI, instr);
               continue;
           }
           break;
@@ -464,7 +494,7 @@ export class Cpu {
           const b = (instr << 16) >> 16;
           const r = (a + b) | 0;
           if (((a ^ r) & (b ^ r)) < 0) {
-            this.exception(EXC_OV, 0);
+            this.exception(EXC_OV, instr);
             continue;
           }
           wr = rt;
@@ -503,20 +533,30 @@ export class Cpu {
         case 0x10: {
           // COP0
           if ((this.sr & 0x10000002) === 2) {
-            this.exception(EXC_CPU, 0);
+            this.exception(EXC_CPU, instr);
             continue;
           }
           if (rs === 0) {
-            // MFC0 (load delay)
-            this.delayedLoad(rt, this.readCop0((instr >>> 11) & 31));
+            // MFC0 (load delay). Reading the unimplemented r0-r2, r4, r10 is a reserved instruction
+            // (psxtest_cpx ILLEGAL: MFC0 r0).
+            const r = (instr >>> 11) & 31;
+            if (r < 16 && ((1 << r) & 0x0417) !== 0) {
+              this.exception(EXC_RI, instr);
+              continue;
+            }
+            this.delayedLoad(rt, this.readCop0(r));
           } else if (rs === 4) {
-            // MTC0
-            this.writeCop0((instr >>> 11) & 31, gpr[rt]);
+            // MTC0. An interrupt enabled by an SR write is taken after the next instruction
+            // (psxtest_cpx; a CAUSE software interrupt write is kept immediate, no evidence).
+            const r = (instr >>> 11) & 31;
+            this.writeCop0(r, gpr[rt]);
+            if (r === 12 && (this.sr & 1) !== 0)
+              this.irqHold = (((this.cause & 0x300) | (this.irq.line ? 0x400 : 0)) & this.sr & 0x700) !== 0;
           } else if (rs >= 0x10) {
             // COP0 command: RFE; anything else (TLB ops, no TLB here) does nothing.
             if ((instr & 0x3f) === 0x10) this.sr = ((this.sr & ~0xf) | ((this.sr >>> 2) & 0xf)) >>> 0;
           } else {
-            this.exception(EXC_RI, 0);
+            this.exception(EXC_RI, instr);
             continue;
           }
           break;
@@ -524,17 +564,17 @@ export class Cpu {
         case 0x11: // COP1 (not present)
         case 0x13: // COP3 (not present)
           if ((this.sr & (1 << (28 + ((instr >>> 26) & 3)))) === 0) {
-            this.exception(EXC_CPU, (instr >>> 26) & 3);
+            this.exception(EXC_CPU, instr);
             continue;
           }
           break;
         case 0x12: {
           // COP2 (GTE)
           if ((this.sr & 0x40000000) === 0) {
-            this.exception(EXC_CPU, 2);
+            this.exception(EXC_CPU, instr);
             continue;
           }
-          if (sched.now < this.gteReady) sched.now = this.gteReady;
+          if (sched.now < this.gteReady) sched.now = this.gteReady + 1;
           if ((instr & 0x02000000) !== 0) {
             this.gteReady = sched.now + this.gte.execute(instr & 0x1ffffff);
           } else if (rs === 0) {
@@ -546,7 +586,7 @@ export class Cpu {
           } else if (rs === 6) {
             this.gte.writeControl((instr >>> 11) & 31, gpr[rt]);
           } else {
-            this.exception(EXC_RI, 0);
+            this.exception(EXC_RI, instr);
             continue;
           }
           break;
@@ -556,9 +596,10 @@ export class Cpu {
         case 0x20: {
           // LB
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, 0)) continue;
           if (addr > 0x7fffffff && (this.sr & 2) !== 0) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
@@ -574,9 +615,10 @@ export class Cpu {
         case 0x21: {
           // LH
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, 1)) continue;
           if ((addr & 1) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
@@ -593,9 +635,10 @@ export class Cpu {
         case 0x26: {
           // LWR
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, (instr >>> 26) === 0x22 ? 7 : 0)) continue;
           if (addr > 0x7fffffff && (this.sr & 2) !== 0) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           // Only the bytes that are merged are accessed (matters for I/O timing/side effects).
@@ -620,9 +663,10 @@ export class Cpu {
         case 0x23: {
           // LW
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, 3)) continue;
           if ((addr & 3) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
@@ -642,9 +686,10 @@ export class Cpu {
         case 0x24: {
           // LBU
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, 0)) continue;
           if (addr > 0x7fffffff && (this.sr & 2) !== 0) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
@@ -660,9 +705,10 @@ export class Cpu {
         case 0x25: {
           // LHU
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, 1)) continue;
           if ((addr & 1) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
@@ -680,9 +726,10 @@ export class Cpu {
         case 0x28: {
           // SB
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 2, 0)) continue;
           if (addr > 0x7fffffff && (this.sr & 2) !== 0) {
             this.badVaddr = addr;
-            this.exception(EXC_ADES, 0);
+            this.exception(EXC_ADES, instr);
             continue;
           }
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, gpr[rt]);
@@ -700,9 +747,10 @@ export class Cpu {
         case 0x29: {
           // SH
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 2, 1)) continue;
           if ((addr & 1) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADES, 0);
+            this.exception(EXC_ADES, instr);
             continue;
           }
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, gpr[rt]);
@@ -721,9 +769,10 @@ export class Cpu {
         case 0x2e: {
           // SWR
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 2, (instr >>> 26) === 0x2a ? 7 : 0)) continue;
           if (addr > 0x7fffffff && (this.sr & 2) !== 0) {
             this.badVaddr = addr;
-            this.exception(EXC_ADES, 0);
+            this.exception(EXC_ADES, instr);
             continue;
           }
           const aligned = (addr & ~3) >>> 0;
@@ -747,9 +796,10 @@ export class Cpu {
         case 0x2b: {
           // SW
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 2, 3)) continue;
           if ((addr & 3) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADES, 0);
+            this.exception(EXC_ADES, instr);
             continue;
           }
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, gpr[rt]);
@@ -769,13 +819,14 @@ export class Cpu {
         case 0x32: {
           // LWC2
           if ((this.sr & 0x40000000) === 0) {
-            this.exception(EXC_CPU, 2);
+            this.exception(EXC_CPU, instr);
             continue;
           }
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 1, 3)) continue;
           if ((addr & 3) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADEL, 0);
+            this.exception(EXC_ADEL, instr);
             continue;
           }
           if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
@@ -785,23 +836,24 @@ export class Cpu {
             this.exception(EXC_DBE, 0);
             continue;
           }
-          if (sched.now < this.gteReady) sched.now = this.gteReady;
+          if (sched.now < this.gteReady) sched.now = this.gteReady + 1;
           this.gte.writeData(rt, v >>> 0);
           break;
         }
         case 0x3a: {
           // SWC2
           if ((this.sr & 0x40000000) === 0) {
-            this.exception(EXC_CPU, 2);
+            this.exception(EXC_CPU, instr);
             continue;
           }
           const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, 2, 3)) continue;
           if ((addr & 3) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
             this.badVaddr = addr;
-            this.exception(EXC_ADES, 0);
+            this.exception(EXC_ADES, instr);
             continue;
           }
-          if (sched.now < this.gteReady) sched.now = this.gteReady;
+          if (sched.now < this.gteReady) sched.now = this.gteReady + 1;
           const v = this.gte.readData(rt);
           if ((this.sr & 0x10000) !== 0) this.isolatedStore(addr, v);
           else {
@@ -822,17 +874,35 @@ export class Cpu {
         case 0x39: // SWC1
         case 0x3b: {
           // SWC3: no such coprocessor data path; unusable unless enabled (even
-          // COP0 in kernel mode), else ignored.
-          const n = (instr >>> 26) & 3;
-          if ((this.sr & (1 << (28 + n))) === 0) {
-            this.exception(EXC_CPU, n);
+          // COP0 in kernel mode). Enabled, the CPU still does the word access:
+          // address error, data breakpoint and bus error as for LW/SW; a load's
+          // word is dropped, a store writes 0 (what is driven is unknown).
+          if ((this.sr & (1 << (28 + ((instr >>> 26) & 3)))) === 0) {
+            this.exception(EXC_CPU, instr);
+            continue;
+          }
+          const store = (instr & 0x20000000) !== 0;
+          const addr = (gpr[rs] + ((instr << 16) >> 16)) >>> 0;
+          if (this.dbrk !== 0 && this.dataBreak(addr, store ? 2 : 1, 3)) continue;
+          if ((addr & 3) !== 0 || (addr > 0x7fffffff && (this.sr & 2) !== 0)) {
+            this.badVaddr = addr;
+            this.exception(store ? EXC_ADES : EXC_ADEL, instr);
+            continue;
+          }
+          if (store && (this.sr & 0x10000) !== 0) break; // isolated cache: no bus access
+          if ((bus.cacheCtrl & 0x800) !== 0) this.fetchAhead();
+          if (store) bus.write32(addr, 0);
+          else bus.read32(addr);
+          if (bus.err) {
+            bus.err = false;
+            this.exception(EXC_DBE, 0);
             continue;
           }
           break;
         }
 
         default:
-          this.exception(EXC_RI, 0);
+          this.exception(EXC_RI, instr);
           continue;
       }
 
@@ -933,7 +1003,7 @@ export class Cpu {
       const instr = this.bus.peek32(pc);
       if (instr >>> 25 === 0x25) {
         const sched = this.sched;
-        if (sched.now < this.gteReady) sched.now = this.gteReady;
+        if (sched.now < this.gteReady) sched.now = this.gteReady + 1;
         this.gteReady = sched.now + this.gte.execute(instr & 0x1ffffff);
       }
     }
@@ -942,31 +1012,84 @@ export class Cpu {
     this.curTaken = this.branchTaken;
     const target = this.nextPc;
     this.exception(EXC_INT, 0);
-    if (this.curDelay && this.curTaken) this.tar = target;
+    if (this.curDelay) this.tar = target; // where the branch continues (pc was not advanced)
   }
 
-  private exception(code: number, ce: number): void {
+  /**
+   * Raise exception `code` for the current instruction. CAUSE.CE receives bits 26-27 of `instr` (the faulting
+   * instruction word, 0 when there is none) whatever the exception.
+   */
+  private exception(code: number, instr: number): void {
     // The previous instruction's load completes; the faulting instruction's does not.
     const lr = this.ldReg;
     if (lr !== 0) this.gpr[lr] = this.ldVal;
     this.ldReg = 0;
     this.nldReg = 0;
+    this.irqHold = false;
 
-    let cause = (this.cause & 0x300) | (code << 2) | (ce << 28);
+    let cause = (this.cause & 0x300) | (code << 2) | (instr & 0x0c000000) << 2;
     let epc = this.curPc;
     if (this.curDelay) {
       epc = (epc - 4) >>> 0;
       cause |= 0x80000000; // BD
-      if (this.curTaken) {
-        cause |= 0x40000000; // BT
-        this.tar = this.pc; // branch target (pc was advanced to it)
-      }
+      if (this.curTaken) cause |= 0x40000000; // BT
+      // pc was advanced to where the branch continues: its target, or branch + 8 when not taken.
+      this.tar = this.pc;
     }
     this.cause = cause >>> 0;
     this.epc = epc;
     const sr = this.sr;
     this.sr = ((sr & ~0x3f) | ((sr << 2) & 0x3f)) >>> 0;
     this.setPc((sr & 0x400000) !== 0 ? 0xbfc00180 : 0x80000080);
+  }
+
+  /**
+   * Execution breakpoint check for the fetch at `pc` (DCIC bits 23 + 24 set); `ok` = the fetch has no address
+   * error. See `breakHit`.
+   */
+  private execBreak(pc: number, ok: boolean): boolean {
+    const m = ((pc ^ this.bpc) & this.bpcm) === 0;
+    return m && this.breakHit(pc, 0x03, ok, m, m);
+  }
+
+  /**
+   * Data breakpoint check for a load (`kind` 1) or store (`kind` 2) at `addr` (DCIC bits 23 + 25 + 26/27 set).
+   * `align` is the address error mask (0, 1, 3; LWR/SWR use 0), or 7 for LWL/SWL, which have no address error and
+   * whose breakpoint compare uses the word address. See `breakHit`.
+   */
+  private dataBreak(addr: number, kind: number, align: number): boolean {
+    if ((this.dbrk & kind) === 0) return false;
+    const mb = ((addr ^ this.bda) & this.bdam) === 0;
+    const ma = align === 7 ? (((addr & ~3) ^ this.bda) & this.bdam) === 0 : mb;
+    if (!ma && !mb) return false;
+    const ok = (align === 7 || (addr & align) === 0) && (addr < 0x80000000 || (this.sr & 2) === 0);
+    return this.breakHit(addr, kind === 1 ? 0x0d : 0x15, ok, ma, mb);
+  }
+
+  /**
+   * Breakpoint hit (Amidog psxtest_cpx, measured in kernel mode). DCIC bit 30 arms addresses below 80000000h,
+   * bit 29 the ones above. A match there (`ma`) sets the status bits `bits` and, with DCIC bit 31 and no address
+   * error (`ok`), raises the debug exception, which wins over a bus error (returns true). Measured besides,
+   * without a model behind it: a byte address match (`mb`) in the other half also sets the status bits when the
+   * access completes (no address error, no bus error: not 40000000h-7FFFFFFFh or KSEG2) and DCIC bit 31 is clear.
+   */
+  private breakHit(addr: number, bits: number, ok: boolean, ma: boolean, mb: boolean): boolean {
+    const dcic = this.dcic;
+    if (ma && (dcic & (addr < 0x80000000 ? 0x40000000 : 0x20000000)) !== 0) {
+      this.dcic = (dcic | bits) >>> 0;
+      if ((dcic & 0x80000000) === 0 || !ok) return false;
+      this.debugBreak();
+      return true;
+    }
+    if (mb && (dcic & 0x80000000) === 0 && (dcic & 0x60000000) !== 0 && ok && (addr & 0xc0000000) !== 0x40000000 && addr < 0xc0000000)
+      this.dcic = (dcic | bits) >>> 0;
+    return false;
+  }
+
+  /** Debug (hardware breakpoint) exception: BP with CE 0, vector 80000040h (BFC00140h with BEV). */
+  private debugBreak(): void {
+    this.exception(EXC_BP, 0);
+    this.setPc((this.sr & 0x400000) !== 0 ? 0xbfc00140 : 0x80000040);
   }
 
   readCop0(r: number): number {
@@ -1008,6 +1131,8 @@ export class Cpu {
         break;
       case 7:
         this.dcic = (v & 0xff80f03f) >>> 0;
+        this.ibrk = (v & 0x01800000) === 0x01800000;
+        this.dbrk = (v & 0x02800000) === 0x02800000 ? (v >>> 26) & 3 : 0;
         break;
       case 9:
         this.bdam = v >>> 0;
